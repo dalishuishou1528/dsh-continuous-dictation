@@ -11,6 +11,7 @@ import { createVoiceprintService, VOICEPRINT_CHANNEL } from './voiceprint.js'
 import { createStreamingService } from './streaming.js'
 import { createEmotionService } from './emotion.js'
 import { createVoiceToneRegistry, registerVoiceToneContext } from './voice-tone.js'
+import { createGlossaryService } from './asr-glossary.js'
 
 export const name = 'continuous-dictation'
 
@@ -27,6 +28,7 @@ export function apply(ctx) {
   const streaming = createStreamingService()
   const emotion = createEmotionService()
   const voiceTone = createVoiceToneRegistry()
+  const glossary = createGlossaryService()
 
   // Session-scoped tone hint: never in the user message or chat bubble, but DSH
   // persists it as a collapsed, expandable runtime-context injection (and logs it).
@@ -44,6 +46,7 @@ export function apply(ctx) {
     const dispose = connection.rpc.handle(VOICEPRINT_CHANNEL, (endpoint, payload, signal) => {
       void signal
       if (typeof endpoint === 'string' && endpoint.startsWith('stream/')) return streaming.rpc(endpoint, payload)
+      if (typeof endpoint === 'string' && endpoint.startsWith('glossary/')) return glossary.rpc(endpoint, payload)
       if (endpoint === 'emotion/remember') {
         const stored = voiceTone.remember(payload || {})
         if (stored !== null) return { ok: true, value: { stored: true, label: stored.label, zh: stored.zh } }

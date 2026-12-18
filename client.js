@@ -345,6 +345,7 @@ window.__ModuleLoader__.load({
       globalSchedulesLabel: '自动化任务页',
       globalConversationLabel: '会话',
       dismiss: '关闭',
+      glossaryCorrected: '已按术语表校正：{pairs}',
     }
 
     const EN = {
@@ -416,6 +417,7 @@ window.__ModuleLoader__.load({
       globalSchedulesLabel: 'Scheduled tasks',
       globalConversationLabel: 'conversation',
       dismiss: 'Dismiss',
+      glossaryCorrected: 'Glossary corrections: {pairs}',
     }
 
     /* ------------------------------------------------------------------ *
@@ -905,7 +907,7 @@ window.__ModuleLoader__.load({
           busy: 0, level: 0, lastText: '', provider: '',
           voiceprint: 'loading', voiceError: '', enrolling: false,
           enrollIndex: 0, enrollSubmitting: false, interimText: '', heldText: '',
-          globalStatus: '', globalTone: 'info',
+          globalStatus: '', globalTone: 'info', lastCorrections: [],
         }
         this.on = false
         this.mode = null
@@ -1092,7 +1094,7 @@ window.__ModuleLoader__.load({
         this.set({
           enabled: true, phase: 'starting', error: null, message: '', busy: 0, level: 0, provider: '',
           voiceError: '', enrolling: false, enrollIndex: 0, enrollSubmitting: false,
-          globalStatus: '', globalTone: 'info',
+          globalStatus: '', globalTone: 'info', lastCorrections: [],
         })
         if (this.timer === null) this.timer = window.setInterval(() => this.tick(), 200)
         this.tick()
@@ -1112,7 +1114,7 @@ window.__ModuleLoader__.load({
         this.set({
           enabled: true, phase: 'starting', error: null, message: '', busy: 0, level: 0, provider: '',
           voiceError: '', enrolling: true, enrollIndex: 0, enrollSubmitting: false,
-          globalStatus: '', globalTone: 'info',
+          globalStatus: '', globalTone: 'info', lastCorrections: [],
         })
         if (this.timer === null) this.timer = window.setInterval(() => this.tick(), 200)
         this.tick()
@@ -1128,7 +1130,7 @@ window.__ModuleLoader__.load({
         this.set({
           enabled: false, phase: 'off', message: typeof message === 'string' ? message : '', error: null,
           busy: 0, level: 0, enrolling: false, enrollIndex: 0, enrollSubmitting: false,
-          voiceError: '', globalStatus: '', globalTone: 'info',
+          voiceError: '', globalStatus: '', globalTone: 'info', lastCorrections: [],
         })
       }
 
@@ -1461,8 +1463,8 @@ window.__ModuleLoader__.load({
         if (this.mode !== 'listen') return
         // A new candidate starts a new turn for the root HUD; do not let the
         // previous command result hide this utterance's live subtitles.
-        if (this.snapshot.globalStatus || this.snapshot.globalTone === 'error') {
-          this.set({ globalStatus: '', globalTone: 'info' })
+        if (this.snapshot.globalStatus || this.snapshot.globalTone === 'error' || this.snapshot.lastCorrections.length > 0) {
+          this.set({ globalStatus: '', globalTone: 'info', lastCorrections: [] })
         }
         // A short silence candidate is only a checkpoint. Keep the candidate audio
         // and the partial text across candidates until the content check says the
@@ -1591,7 +1593,14 @@ window.__ModuleLoader__.load({
           this.abort = controller
           const request = { audioBase64: base64 }
           if (cat.selection.providerId) request.providerId = cat.selection.providerId
-          if (cat.selection.language) request.language = cat.selection.language
+          const selectedProvider = (cat.providers || []).find(provider => provider.id === cat.selection.providerId)
+          const selectedLanguages = selectedProvider && Array.isArray(selectedProvider.languages) ? selectedProvider.languages : []
+          // Speak Mandarin by default when the UI is on `auto`. Providers that
+          // only declare `auto` (for example cloud DeepSeek) receive auto from
+          // the Host anyway, so this never sends a hint they reject.
+          let language = cat.selection.language
+          if ((!language || language === 'auto') && selectedLanguages.includes('zh')) language = 'zh'
+          if (language) request.language = language
           const result = await this.services.transcribe(request, controller.signal)
           if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
           if (!result || result.ok !== true) {
@@ -1602,10 +1611,29 @@ window.__ModuleLoader__.load({
           const text = String((result.value && result.value.text) || '').trim()
           if (text === '') { this.set({ message: this.t('empty') }); this.discardUtterance(); return }
           // `base64` now contains the WHOLE accumulated utterance, so the speech
-          // provider returns the whole transcript (not a delta). Using text directly
-          // avoids appending the first half twice. On another incomplete candidate we
-          // simply transcribe the accumulated audio again and judge the full text.
-          const combined = text
+          // provider returns the whole transcript (not a delta). A local pinyin
+          // glossary pass fixes known domain homophones; failure leaves raw ASR
+          // text untouched. On another incomplete candidate we transcribe the
+          // accumulated audio again and judge the full text.
+          let combined = text
+          let corrections = []
+          if (typeof this.services.glossary === 'function') {
+            try {
+              const refined = await this.services.glossary(text)
+              if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
+              // voiceRpc already unwraps the Host envelope and throws on failure.
+              if (refined && typeof refined.text === 'string') {
+                const nextText = refined.text.trim()
+                if (nextText !== '') combined = nextText
+                if (Array.isArray(refined.corrections)) {
+                  corrections = refined.corrections
+                    .filter(item => item && typeof item.from === 'string' && typeof item.to === 'string' && item.from !== item.to)
+                    .slice(0, 10)
+                }
+              }
+            } catch (_) { /* local glossary is optional; raw ASR always wins on failure */ }
+          }
+          this.set({ lastCorrections: corrections })
           const totalSamples = Number.isFinite(audioSamples)
             ? audioSamples
             : this.utteranceAudio.reduce((sum, part) => sum + part.length, 0)
@@ -1944,6 +1972,10 @@ window.__ModuleLoader__.load({
       else text = t('globalListening')
 
       const transcript = String(state.interimText || state.heldText || '')
+      const correctionPairs = Array.isArray(state.lastCorrections) && state.lastCorrections.length > 0
+        ? state.lastCorrections.slice(0, 3).map(item => item.from + '→' + item.to).join('、')
+          + (state.lastCorrections.length > 3 ? '…' : '')
+        : ''
       const showHelp = state.phase === 'listening' && !state.enrolling && state.busy === 0
         && !state.globalStatus && !state.error && !state.voiceError && !state.message
       return h('div', { className: 'dcd-hud-layer' },
@@ -1978,6 +2010,8 @@ window.__ModuleLoader__.load({
           text !== '' ? h('div', { className: 'dcd-hud-status', 'data-error': tone === 'error' ? 'true' : 'false', role: 'status', 'aria-live': 'polite' }, text) : null,
           transcript !== '' && state.busy === 0 && state.interimText && text !== t('hearing', { text: transcript })
             ? h('div', { className: 'dcd-hud-transcript' }, t('hearing', { text: transcript })) : null,
+          correctionPairs !== ''
+            ? h('div', { className: 'dcd-hud-correction' }, t('glossaryCorrected', { pairs: correctionPairs })) : null,
           showHelp ? h('div', { className: 'dcd-hud-help' }, t('globalHelp')) : null))
     }
 
@@ -2032,6 +2066,7 @@ window.__ModuleLoader__.load({
 .dcd-hud-status { margin-top:5px; color:var(--dsw-alias-label-primary); white-space:pre-wrap; overflow-wrap:anywhere; }
 .dcd-hud-status[data-error="true"] { color:var(--dsw-alias-state-error-primary); }
 .dcd-hud-transcript { margin-top:3px; color:var(--dsw-alias-label-secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dcd-hud-correction { margin-top:3px; color:var(--dsw-alias-brand-primary); font-size:11px; overflow-wrap:anywhere; }
 .dcd-hud-help { margin-top:4px; color:var(--dsw-alias-label-secondary); font-size:11px; opacity:.82; }
 @keyframes dcd-pulse { 0%,100% { opacity:.35 } 50% { opacity:1 } }
 @media (prefers-reduced-motion: reduce) { .dcd-root[data-phase="listening"] .dcd-dot, .dcd-gbtn[data-on="true"] .dcd-dot, .dcd-hud[data-on="true"] .dcd-hud-head .dcd-dot { animation:none; } }
@@ -2083,6 +2118,7 @@ window.__ModuleLoader__.load({
           transcribe: (request, signal) => scope.remote.speech.transcribe(request, signal),
           voiceprint,
           streaming,
+          glossary: text => voiceRpc('glossary/refine', { text }),
         }
         // One controller lives for the whole page/profile lifetime. Session-scoped
         // components unmount whenever you switch sessions; a root-scoped voice
@@ -2137,7 +2173,7 @@ window.__ModuleLoader__.load({
         encodeWave16k, bytesToBase64, toTargetRate, concatFloat32, float32ToPcm16Base64,
         isLikelyComplete, carryIncompleteText, inferTextAnger, resolveEmotion, utteranceBudgetFromCatalog,
         SpeechSegmenter, createAudioActivity, DictationController,
-        interpretGlobalVoiceCommand, createGlobalVoiceRouter,
+        interpretGlobalVoiceCommand, createGlobalVoiceRouter, createVoiceRpc,
       },
     }
   },

@@ -32,3 +32,9 @@ This repository's own source code is licensed under MIT (see `LICENSE`). **Model
 ## Runtime dependencies provided by DSH
 
 The plugin uses the `sherpa-onnx-node` native runtime installed with DeepSeek Harness, and optionally SenseVoiceSmall already installed by DSH for the experimental tone hint. Those packages and weights are not redistributed here. They are covered by their own licenses.
+
+## Pinyin glossary dependency
+
+- Package: `pinyin-pro` 3.29.5 (MIT), author zh-lx.
+- Source: <https://github.com/zh-lx/pinyin-pro> and <https://www.npmjs.com/package/pinyin-pro>.
+- Used only in the local Host-side pinyin homophone correction pass. The package is installed from npm as a normal dependency and is not modified. Its license text is at `licenses/pinyin-pro-LICENSE.txt`.

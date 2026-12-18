@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 (2026-12-19)
+
+- Mandarin accuracy pass 1: final ASR requests now hint `zh` when DSH speech is on `auto` and the chosen provider advertises Mandarin; providers that only accept `auto` still receive `auto`. The user's explicit language setting is respected.
+- Added a local, deterministic Host-side glossary pass before routing/sending: equal-tone pinyin matches (for example `钩机 → 勾稽`) are corrected against a curated **finance/audit** term list (DSH command words intentionally excluded from the default list). No audio or text leaves the machine for this pass.
+- Added optional user glossary at `~/.dsh/continuous-dictation/glossary.json` (`{"terms":[...],"replace":{"误写":"正写"},"protect":["原样保留"]}`), read without restart; malformed files fall back to the defaults. Explicit `replace` targets and `protect` spans are final and not re-corrected by the pinyin pass.
+- Global HUD reports applied corrections (`已按术语表校正：…`). Tests now 71: 7 glossary/route tests and a voiceRpc unwrapping test in global tests; the global controller test verifies hint/refinement/corrections.
+- Fixed before release (independent review): glossary results are unwrapped values from `voiceRpc`, not the Host wire envelope; added direct `voiceRpc` and index RPC integration tests. Removed high-collision default terms (`研发支出`, `普通话`, `审计意见`) with negative tests (`研发之初`, `普通化`, `审计一件`).
+- Fixed before release (second independent-review pass): explicit replacement outputs and `protect` spans are final; add tests that replacement targets are not re-corrected, wrong spellings can be preserved, and default collisions are reversible. Documented that the glossary file/matches are not logged but corrected text persists as the normal prompt.
+- Known limits: glossary only fixes known vocabulary and can still over-correct an intentional homophone; it does not make SenseVoice/DeepSeek perfect and numbers/punctuation/ITN are not rewritten.
+
 ## 0.3.0 (2026-12-18)
 
 - **Global root-level voice control (Skydive-style)**: one `DictationController` persists across session switches; the old per-session composer button is no longer registered.

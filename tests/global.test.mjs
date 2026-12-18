@@ -10,7 +10,7 @@ let definition
 const fakeWindow = { __ModuleLoader__: { load(d) { definition = d } } }
 new Function('window', source)(fakeWindow)
 const plugin = definition.factory(() => ({ Component: class {} }))
-const { interpretGlobalVoiceCommand, createGlobalVoiceRouter, DictationController } = plugin.__test
+const { interpretGlobalVoiceCommand, createGlobalVoiceRouter, DictationController, createVoiceRpc } = plugin.__test
 
 test('global voice commands parse into explicit UI intents, otherwise remain ordinary prompts', () => {
   assert.deepEqual(interpretGlobalVoiceCommand('新建会话'), { kind: 'new-session' })
@@ -157,20 +157,34 @@ test('soft “open/return to … conversation” phrasing falls back to an ordin
 
 test('global mode hands recognized text to the root sink without touching a Session draft', async () => {
   const received = []
+  const requests = []
+  const glossaryCalls = []
   let inserts = 0
   const env = { current: { input: { phase: 'plain', draft: '', draftRev: 1 }, inputActions: { insertText() { inserts += 1; return true } }, running: false, audio: { active: false } } }
   const ctrl = new DictationController(env, {
     voiceprint: { verify: async () => ({ match: true, score: 0.9, threshold: 0.55 }) },
-    transcribe: async () => ({ ok: true, value: { text: '打开插件市场' } }),
+    transcribe: async (request) => { requests.push(request); return { ok: true, value: { text: '打开插件试场' } } },
+    glossary: async (text) => {
+      glossaryCalls.push(text)
+      // This mirrors the unwrapped value returned by createVoiceRpc (the Host
+      // wire envelope is removed by that helper and failures throw).
+      return { text: '打开插件市场', corrections: [{ from: '打开插件试场', to: '打开插件市场' }] }
+    },
   })
   ctrl.t = (key) => key
   ctrl.resultSink = (text) => { received.push(text); return Promise.resolve() }
   ctrl.on = true
   ctrl.mode = 'listen'
-  ctrl.catalog = { selection: { providerId: 'p', language: 'zh' } }
+  ctrl.catalog = {
+    selection: { providerId: 'p', language: 'auto' },
+    providers: [{ id: 'p', name: 'SenseVoice', location: 'local', languages: ['auto', 'zh'] }],
+  }
   ctrl.busy = 1
   await ctrl.transcribeOne('eA==', 0)
   assert.deepEqual(received, ['打开插件市场'])
+  assert.deepEqual(glossaryCalls, ['打开插件试场'])
+  assert.equal(requests[0].language, 'zh', 'auto becomes zh for a provider that supports Mandarin')
+  assert.deepEqual(ctrl.getSnapshot().lastCorrections, [{ from: '打开插件试场', to: '打开插件市场' }])
   assert.equal(inserts, 0, 'global mode must not write into the old per-session composer')
   // A dismissed startup/enrollment error and the last command result must not
   // stick across an explicit stop/start cycle.
@@ -179,4 +193,20 @@ test('global mode hands recognized text to the root sink without touching a Sess
   assert.equal(ctrl.getSnapshot().voiceError, '')
   assert.equal(ctrl.getSnapshot().globalStatus, '')
   assert.equal(ctrl.getSnapshot().enabled, false)
+})
+
+test('voiceRpc unwraps the Host envelope and throws on failures before the controller consumes it', async () => {
+  const value = { text: '钩机差异', corrections: [{ from: '钩机', to: '勾稽' }] }
+  let failing = false
+  const rpc = createVoiceRpc({
+    rpc: {
+      call: async () => failing
+        ? { ok: false, error: { code: 'glossary/bad-input', message: 'bad input', details: {} } }
+        : { ok: true, value },
+    },
+  })
+  assert.equal(await rpc('glossary/refine', { text: '钩机差异' }), value)
+  assert.equal((await rpc('glossary/refine', { text: '钩机差异' })).value, undefined)
+  failing = true
+  await assert.rejects(() => rpc('glossary/refine', { text: 'x' }), (error) => error.code === 'glossary/bad-input')
 })

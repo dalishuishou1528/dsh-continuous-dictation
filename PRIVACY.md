@@ -8,6 +8,7 @@ This plugin runs on a local DeepSeek Harness (DSH) Host and its browser session.
 |---|---|---|
 | `voiceprint.json` | Enrollment metadata and **four 192-number vectors**: one normalized embedding per enrollment sample (3) and their normalized mean. Also threshold, consistency threshold, quality score, timestamps, model id/SHA. Plaintext JSON; `0600` is best-effort on Windows, **not encryption**. No raw audio. | Until overwritten by re-enrollment or manually deleted. |
 | `verify-log.jsonl` (+ `.old`) | Numeric diagnostics only: UTC timestamp, fixed source enum (`preview`, `candidate` or `other`), match boolean, score/meanScore/bestScore, threshold, durationMs. No audio or transcript. | Current file rotates to `.old` after ~256 KB; about two files. Deleting the voiceprint via reset does **not** delete these logs. |
+| `glossary.json` (optional, user-created) | User-supplied vocabulary terms, explicit replacement pairs and protect spans. It contains no audio. | Until the user edits or deletes it. |
 
 The plugin itself does not persist microphone recordings, PCM buffers or transcripts. PCM lives in browser memory while listening; completed candidate audio lives in browser memory until the utterance ends. DSH session storage is separate and is described below.
 
@@ -16,6 +17,7 @@ The plugin itself does not persist microphone recordings, PCM buffers or transcr
 - Enrollment embeddings, verification scores and audio used for voiceprint checking never leave the local Host.
 - After a candidate passes voiceprint, the plugin calls DSH's configured speech provider with the whole utterance WAV. If the selected provider is DeepSeek cloud ASR, that audio leaves the machine under DSH/DeepSeek's terms and may be billed. With local SenseVoice it stays local.
 - The optional streaming Zipformer and the optional tone model run locally. No audio is sent to them over the network at inference time.
+- The optional pinyin glossary pass runs inside the local Host process. It receives final ASR text only in memory and sends nothing over the network; it does not write a correction log.
 - `scripts/download-models.mjs` makes outbound HTTP requests only to download public model files; it sends no user audio.
 
 ## Voice prompts and the legacy tone hint
@@ -23,6 +25,8 @@ The plugin itself does not persist microphone recordings, PCM buffers or transcr
 The v0.3 global voice controller sends recognized text through DSH's normal Session API: it becomes a prompt in the current session, or in a newly created session. That text is therefore persisted in the relevant DSH session history under DSH's normal rules; creating a session or sending a prompt leaves those domain records.
 
 The global controller does **not** call the legacy experimental `emotion/remember` tone hint. The Host RPC is still present for backwards compatibility: if another local caller invokes it, the first 160 characters of the supplied text can be materialized by DSH as a persistent runtime-context snapshot in the session history, even after the five-minute memory TTL. To remove such a record, delete the corresponding DSH session/history with DSH's own tools.
+
+When glossaries replace a homophone, the corrected text — not the original ASR spelling — is what the global router sends and DSH persists as the prompt. The HUD's correction note is browser UI state only and is cleared on the next utterance/stop.
 
 ## Cloud speech settings
 
