@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 (2026-12-18)
+
+- **Global root-level voice control (Skydive-style)**: one `DictationController` persists across session switches; the old per-session composer button is no longer registered.
+- Added an always-available **Global voice** button in `sidebar.footer.action` and a root `shell.overlay` HUD (state, level, interim text, errors, Stop). Both are root-scoped and survive conversation/panel changes.
+- Voice router commands: new session, new session with prompt, switch to named/previous/next session, open plugins/plugin market page, open scheduled-tasks page, return to conversation, stop. Other text is sent to the current session (or a new session when none is active) via `Session.prompt` + `Sessions.create`.
+- Switch targets only sidebar-visible ordinary sessions (subagent/side/archived records excluded). Broad “回到…继续分析”/“去查…” phrases remain ordinary prompts. Root HUD startup/enrollment errors remain visible, live transcripts take priority over the previous result, and listening exposes Re-enroll.
+- Non-current blank placeholders are also excluded from switching. Soft “打开/回到…会话” phrases with no matching title fall back to an ordinary prompt; only explicit 切换到/切到/换到/switch-to misses are reported without sending. A voiceprint that disappears mid-session is now shown as a root-level error after stopping.
+- Added English intents matching the English HUD help.
+- Root HUD overlay entries have no per-session owner; `streamId` isolation and voiceprint gating remain unchanged.
+- Added 7 hermetic router/interpreter tests (total 63).
+
 ## 0.2.0
 
 First public, sanitized release.

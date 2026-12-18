@@ -53,6 +53,225 @@ window.__ModuleLoader__.load({
       return 'dsh-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12)
     }
 
+    /**
+     * Deterministic local commands for the global voice control surface. Anything
+     * that is not recognized as a UI action is sent as a normal prompt.
+     */
+    function interpretGlobalVoiceCommand(raw) {
+      const text = String(raw == null ? '' : raw).trim()
+      if (text === '') return { kind: 'none' }
+      const plain = text.replace(/[。.!！?？]+$/gu, '').replace(/\s+/g, ' ').trim()
+      if (/^(?:停止|关闭|退出|结束|别听了|别说了)(?:全局)?(?:语音(?:命令|控制)?|聆听)?$/u.test(plain)
+        || /^(?:stop|stop listening|stop voice(?: command)?|stop global voice)$/i.test(plain)) return { kind: 'stop' }
+      if (/^(?:返回|回到)(?:当前)?(?:会话|对话|聊天)(?:页面)?$/u.test(plain)
+        || /^(?:back to (?:the )?(?:conversation|chat))$/i.test(plain)) return { kind: 'panel', panel: null }
+      if (/^(?:请|帮我)?\s*(?:打开|进入|去|看看|切换到?)?\s*(?:插件市场|插件商店|插件管理(?:器|页面|页)?|插件页面|插件列表|插件页|插件)$/u.test(plain)
+        || /^(?:open|show|go to) (?:the )?(?:plugin market|plugin manager|plugins?)(?: page)?$/i.test(plain)) {
+        return { kind: 'panel', panel: 'plugins' }
+      }
+      if (/^(?:请|帮我)?\s*(?:打开|进入|去|看看|切换到?)?\s*(?:自动化任务|自动化|定时任务|计划任务|调度|任务列表)(?:页面|页)?$/u.test(plain)
+        || /^(?:open|show|go to) (?:the )?(?:scheduled tasks|schedules?|automation tasks?)(?: page)?$/i.test(plain)) {
+        return { kind: 'panel', panel: 'schedules' }
+      }
+      const newSession = plain.match(/^(?:请|帮我)?\s*(?:新建|创建|新开|开)(?:一个|个)?(?:新(?:的)?)?(?:会话|对话|聊天)(?:[，,：:\s]+(.*))?$/u)
+        || plain.match(/^(?:please\s+)?(?:(?:create|start|open|make)\s+(?:a\s+)?(?:new\s+)?|new\s+)(?:session|conversation|chat)(?:\s*[,:]\s*(.+))?$/i)
+      if (newSession) {
+        const prompt = newSession[1] && newSession[1].trim() !== '' ? newSession[1].trim() : ''
+        // `plain` strips terminal punctuation for matching; keep the user's
+        // original wording/punctuation in the prompt by slicing the raw text.
+        return prompt !== '' ? { kind: 'new-session', prompt: text.slice(text.indexOf(prompt)).trim() } : { kind: 'new-session' }
+      }
+      if (/^(?:新会话|新对话|新聊天)$/u.test(plain)) return { kind: 'new-session' }
+      const relative = plain.match(/^(?:请|帮我)?\s*(?:切换到|切到|换到|转到|回到|返回|去|打开)?\s*(上一个|下一个)(?:会话|对话|聊天)?$/u)
+      if (relative) return { kind: 'switch-session', relative: true, direction: relative[1] === '上一个' ? -1 : 1 }
+      const relativeEn = plain.match(/^(?:please\s+)?(?:switch to|go to|open|take me to)\s+(?:the\s+)?(previous|next)\s+(?:session|conversation|chat)$/i)
+      if (relativeEn) return { kind: 'switch-session', relative: true, direction: relativeEn[1].toLowerCase() === 'previous' ? -1 : 1 }
+      // Only explicit switch verbs may omit a trailing “会话/对话/聊天”.
+      // Broad verbs such as “回到…继续分析/去查一下…” must stay ordinary prompts.
+      const switchCommand = plain.match(/^(?:请|帮我)?\s*(?:切换到|切到|换到)\s*(.+)$/u)
+        || plain.match(/^(?:please\s+)?switch\s+to\s+(.+)$/i)
+      const openNamed = switchCommand ? null : plain.match(/^(?:请|帮我)?\s*(?:回到|返回|去|打开|进入)\s*(.+?)(?:会话|对话|聊天)$/u)
+      const queryRaw = switchCommand ? switchCommand[1] : (openNamed ? openNamed[1] : '')
+      if (queryRaw !== '') {
+        const query = queryRaw.trim().replace(/^[«「“"'']+|[»」”"'']+$/gu, '')
+          .replace(/(?:这个|那个)?(?:的)?(?:会话|对话|聊天)$/u, '').replace(/\s+(?:session|conversation|chat)$/i, '').trim()
+        if (query !== '' && !/^(?:一下|这个|当前|现在)$/u.test(query)) {
+          // “打开/回到…会话” is a weaker cue than “切换到…”: if no title
+          // matches, the router falls back to sending it as an ordinary prompt.
+          return switchCommand
+            ? { kind: 'switch-session', query }
+            : { kind: 'switch-session', query, fallbackPrompt: true }
+        }
+      }
+      return { kind: 'prompt', text }
+    }
+
+    /**
+     * Turns recognized text into DSH UI/domain actions for the root-level voice
+     * surface. It is deliberately DOM-free so the routing rules are testable.
+     */
+    function createGlobalVoiceRouter(options) {
+      const opts = options || {}
+      const t = typeof opts.t === 'function' ? opts.t : (key, vars) => key + (vars ? JSON.stringify(vars) : '')
+      let queue = Promise.resolve()
+
+      const notify = (key, vars, tone = 'info') => {
+        try { if (typeof opts.onStatus === 'function') opts.onStatus(t(key, vars), tone) } catch (_) {}
+      }
+      const listState = () => {
+        try {
+          const state = opts.sessions && opts.sessions.list && opts.sessions.list.getSnapshot()
+          if (state && Array.isArray(state.ids) && state.byId) return state
+        } catch (_) {}
+        return { ids: [], byId: {} }
+      }
+      const currentSessionId = () => {
+        const state = listState()
+        for (const id of state.ids) {
+          const row = state.byId[id]
+          if (row && row.retainedBy && Number(row.retainedBy.mainView) > 0) return id
+        }
+        return undefined
+      }
+      const titleOf = (id) => {
+        const row = listState().byId[id]
+        return row && (row.displayTitle || row.title) ? (row.displayTitle || row.title) : id
+      }
+      const currentWorkspaceId = (sessionId) => {
+        if (!sessionId) return undefined
+        try {
+          const ws = opts.workspaces && opts.workspaces.list && opts.workspaces.list.getSnapshot()
+          const item = ws && Array.isArray(ws.items) ? ws.items.find(entry => Array.isArray(entry.sessionIds) && entry.sessionIds.includes(sessionId)) : undefined
+          return item && item.workspaceId
+        } catch (_) { return undefined }
+      }
+      const promptInto = (id, text) => opts.sessions.using(id, { source: 'controllerOperation' }, async (reference) => {
+        const binding = await reference.ready
+        return binding.session.prompt([{ type: 'text', text }], 'queue')
+      })
+      const ensureAccepted = (result) => {
+        if (!result || result.ok !== true) throw new Error((result && result.error && result.error.message) || '语音指令未被会话接受')
+      }
+      const createSession = async () => {
+        const workspaceId = currentWorkspaceId(currentSessionId())
+        return opts.sessions.create(workspaceId === undefined ? {} : { workspaceId })
+      }
+      const sendNew = async (prompt) => {
+        notify('globalNewSending')
+        const id = await createSession()
+        try { opts.uiWorkspace.openSession(id) } catch (_) {}
+        if (prompt) {
+          ensureAccepted(await promptInto(id, prompt))
+          notify('globalNewSent', { title: titleOf(id) })
+        } else {
+          notify('globalBlankCreated', { title: titleOf(id) })
+        }
+        return { ok: true, action: prompt ? 'new-session-prompt' : 'new-session', sessionId: id }
+      }
+      const switchSession = (cmd) => {
+        const state = listState()
+        let archived = new Set()
+        try {
+          const ws = opts.workspaces && opts.workspaces.list && opts.workspaces.list.getSnapshot()
+          const raw = ws && ws.archivedSessionIds
+          archived = raw instanceof Set ? raw : new Set(Array.isArray(raw) ? raw : [])
+        } catch (_) {}
+        const current = currentSessionId()
+        // Only sidebar-visible ordinary sessions are switch targets. The Host
+        // list also carries subagent/side records, archived sessions, and
+        // non-current blank placeholders; none may be selected by voice.
+        const rows = state.ids.map(id => state.byId[id]).filter(row => row
+          && row.origin !== 'subagent' && row.origin !== 'side' && !archived.has(row.id)
+          && !(row.blank && row.id !== current))
+        const recent = [...rows].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+        let target
+        if (cmd.relative) {
+          const index = recent.findIndex(row => row.id === current)
+          if (cmd.direction < 0) target = index >= 0 ? recent[index + 1] : recent[0]
+          else target = index > 0 ? recent[index - 1] : undefined
+        } else if (!cmd.query) {
+          target = recent.find(row => row.id !== current) || recent[0]
+        } else {
+          const query = String(cmd.query).toLowerCase().replace(/\s+/g, '')
+          const matches = recent.filter(row => String(row.displayTitle || row.title || row.id).toLowerCase().replace(/\s+/g, '').includes(query))
+          if (matches.length === 0) {
+            return { ok: false, action: 'switch-session', reason: 'not-found' }
+          }
+          target = matches.find(row => row.id !== current) || matches[0]
+        }
+        if (!target) {
+          return { ok: false, action: 'switch-session', reason: 'no-session' }
+        }
+        opts.uiWorkspace.openSession(target.id)
+        notify('globalSwitched', { title: titleOf(target.id) })
+        return { ok: true, action: 'switch-session', sessionId: target.id }
+      }
+      const openPanel = (cmd) => {
+        if (cmd.panel === 'plugins') {
+          let opened = false
+          try {
+            const nav = typeof opts.getPluginNavigation === 'function' ? opts.getPluginNavigation() : undefined
+            if (nav && typeof nav.openList === 'function') { nav.openList(); opened = true }
+          } catch (_) {}
+          if (!opened) opts.layout.selectPanel('plugins')
+          notify('globalOpened', { label: t('globalPluginsLabel') })
+        } else if (cmd.panel === null) {
+          opts.layout.selectPanel(null)
+          notify('globalOpened', { label: t('globalConversationLabel') })
+        } else {
+          opts.layout.selectPanel(cmd.panel)
+          notify('globalOpened', { label: cmd.panel === 'schedules' ? t('globalSchedulesLabel') : cmd.panel })
+        }
+        return { ok: true, action: 'panel', panel: cmd.panel }
+      }
+      const sendCurrent = async (text) => {
+        const current = currentSessionId()
+        if (!current) return sendNew(text)
+        notify('globalSending')
+        try { opts.uiWorkspace.openSession(current) } catch (_) {}
+        ensureAccepted(await promptInto(current, text))
+        notify('globalSent', { title: titleOf(current) })
+        return { ok: true, action: 'prompt', sessionId: current }
+      }
+
+      const execute = async (raw) => {
+        const cmd = interpretGlobalVoiceCommand(raw)
+        if (cmd.kind === 'none') return { ok: true, action: 'none' }
+        if (cmd.kind === 'stop') {
+          try { if (typeof opts.onStop === 'function') opts.onStop() } catch (_) {}
+          return { ok: true, action: 'stop' }
+        }
+        try {
+          if (cmd.kind === 'panel') return openPanel(cmd)
+          if (cmd.kind === 'switch-session') {
+            const switched = switchSession(cmd)
+            if (!switched.ok && switched.reason === 'not-found') {
+              if (cmd.fallbackPrompt) return await sendCurrent(String(raw).trim())
+              notify('globalSessionNotFound', { query: cmd.query }, 'error')
+            } else if (!switched.ok && switched.reason === 'no-session') {
+              if (cmd.fallbackPrompt) return await sendCurrent(String(raw).trim())
+              notify('globalNoSessions', null, 'error')
+            }
+            return switched
+          }
+          if (cmd.kind === 'new-session') return await sendNew(cmd.prompt || '')
+          if (cmd.kind === 'prompt') return await sendCurrent(cmd.text)
+          return { ok: true, action: 'none' }
+        } catch (error) {
+          notify('globalFailed', { message: error && error.message ? error.message : String(error) }, 'error')
+          return { ok: false, action: cmd.kind, error: error && error.message ? error.message : String(error) }
+        }
+      }
+      return {
+        execute,
+        handle(raw) {
+          const next = () => execute(raw)
+          queue = queue.then(next, next)
+          return queue
+        },
+      }
+    }
+
     /* ------------------------------------------------------------------ *
      * Localisation
      * ------------------------------------------------------------------ */
@@ -106,6 +325,26 @@ window.__ModuleLoader__.load({
       voiceCheckFailed: '声纹校验失败：{message}',
       voiceUnavailable: '声纹服务不可用：{message}',
       tooLong: '这段语音超过安全时长/大小上限，已取消；请分句后再说一次',
+      globalTrigger: '全局语音',
+      globalStop: '停止全局语音',
+      globalAria: '开启全局语音控制：跨会话持续聆听，可用语音新建或切换会话、打开插件市场或自动化任务',
+      globalListening: '全局语音 · 在听',
+      globalHelp: '可说「新建会话」「切换到…会话」「打开插件市场」「打开自动化任务」',
+      globalSending: '正在发送到当前会话…',
+      globalSent: '已发送到「{title}」',
+      globalNewSending: '正在新建会话并发送…',
+      globalNewSent: '已在新会话「{title}」中发送',
+      globalBlankCreated: '已新建会话「{title}」',
+      globalOpened: '已打开{label}',
+      globalSwitched: '已切换到「{title}」',
+      globalSessionNotFound: '没找到匹配「{query}」的会话，仍在当前页面',
+      globalNoSessions: '没有可切换的会话',
+      globalFailed: '语音操作失败：{message}',
+      globalWorking: '正在处理：{text}',
+      globalPluginsLabel: '插件页（含插件市场入口）',
+      globalSchedulesLabel: '自动化任务页',
+      globalConversationLabel: '会话',
+      dismiss: '关闭',
     }
 
     const EN = {
@@ -157,6 +396,26 @@ window.__ModuleLoader__.load({
       voiceCheckFailed: 'Voiceprint verification failed: {message}',
       voiceUnavailable: 'Voiceprint service unavailable: {message}',
       tooLong: 'Utterance exceeded the safe length/size limit and was discarded; please say it in shorter sentences',
+      globalTrigger: 'Global voice',
+      globalStop: 'Stop global voice',
+      globalAria: 'Start global voice control: stay listening across sessions to create or switch sessions and open plugins, the plugin market, or scheduled tasks',
+      globalListening: 'Global voice · listening',
+      globalHelp: 'Say “new session”, “switch to …”, “open plugin market”, or “open scheduled tasks”',
+      globalSending: 'Sending to the current session…',
+      globalSent: 'Sent to “{title}”',
+      globalNewSending: 'Creating a new session and sending…',
+      globalNewSent: 'Sent in new session “{title}”',
+      globalBlankCreated: 'Created new session “{title}”',
+      globalOpened: 'Opened {label}',
+      globalSwitched: 'Switched to “{title}”',
+      globalSessionNotFound: 'No session matched “{query}”; staying on the current page',
+      globalNoSessions: 'There are no sessions to switch to',
+      globalFailed: 'Voice action failed: {message}',
+      globalWorking: 'Working on: {text}',
+      globalPluginsLabel: 'Plugins (includes the plugin market)',
+      globalSchedulesLabel: 'Scheduled tasks',
+      globalConversationLabel: 'conversation',
+      dismiss: 'Dismiss',
     }
 
     /* ------------------------------------------------------------------ *
@@ -646,6 +905,7 @@ window.__ModuleLoader__.load({
           busy: 0, level: 0, lastText: '', provider: '',
           voiceprint: 'loading', voiceError: '', enrolling: false,
           enrollIndex: 0, enrollSubmitting: false, interimText: '', heldText: '',
+          globalStatus: '', globalTone: 'info',
         }
         this.on = false
         this.mode = null
@@ -682,6 +942,7 @@ window.__ModuleLoader__.load({
         this.previewTotalSamples = 0
         this.nextPreviewVerifyAt = 16000
         this.previewVerifyInFlight = false
+        this.resultSink = null
         this.subscribe = (listener) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
         this.getSnapshot = () => this.snapshot
       }
@@ -831,6 +1092,7 @@ window.__ModuleLoader__.load({
         this.set({
           enabled: true, phase: 'starting', error: null, message: '', busy: 0, level: 0, provider: '',
           voiceError: '', enrolling: false, enrollIndex: 0, enrollSubmitting: false,
+          globalStatus: '', globalTone: 'info',
         })
         if (this.timer === null) this.timer = window.setInterval(() => this.tick(), 200)
         this.tick()
@@ -850,6 +1112,7 @@ window.__ModuleLoader__.load({
         this.set({
           enabled: true, phase: 'starting', error: null, message: '', busy: 0, level: 0, provider: '',
           voiceError: '', enrolling: true, enrollIndex: 0, enrollSubmitting: false,
+          globalStatus: '', globalTone: 'info',
         })
         if (this.timer === null) this.timer = window.setInterval(() => this.tick(), 200)
         this.tick()
@@ -865,6 +1128,7 @@ window.__ModuleLoader__.load({
         this.set({
           enabled: false, phase: 'off', message: typeof message === 'string' ? message : '', error: null,
           busy: 0, level: 0, enrolling: false, enrollIndex: 0, enrollSubmitting: false,
+          voiceError: '', globalStatus: '', globalTone: 'info',
         })
       }
 
@@ -1195,6 +1459,11 @@ window.__ModuleLoader__.load({
           return
         }
         if (this.mode !== 'listen') return
+        // A new candidate starts a new turn for the root HUD; do not let the
+        // previous command result hide this utterance's live subtitles.
+        if (this.snapshot.globalStatus || this.snapshot.globalTone === 'error') {
+          this.set({ globalStatus: '', globalTone: 'info' })
+        }
         // A short silence candidate is only a checkpoint. Keep the candidate audio
         // and the partial text across candidates until the content check says the
         // sentence is complete, so a natural pause no longer cuts the command.
@@ -1285,7 +1554,8 @@ window.__ModuleLoader__.load({
             if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
             if (voiceErrorCode(error) === 'voiceprint/not-enrolled') {
               this.set({ voiceprint: 'missing' })
-              this.turnOff(this.t('voiceNotEnrolled'))
+              this.turnOff()
+              this.set({ voiceError: this.t('voiceNotEnrolled') })
               return
             }
             this.set({ message: this.t('voiceCheckFailed', { message: this.voiceMessage(error) }) })
@@ -1387,6 +1657,16 @@ window.__ModuleLoader__.load({
       }
 
       insertResult(text) {
+        if (typeof this.resultSink === 'function') {
+          this.set({ lastText: text })
+          try {
+            const pending = this.resultSink(text)
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+          } catch (error) {
+            this.set({ message: this.t('failed', { message: errorMessage(error) }) })
+          }
+          return
+        }
         this.pendingTexts.push(text)
         this.flushPending()
         if (this.pendingTexts.length > 0) this.set({ message: this.t('writing') })
@@ -1608,6 +1888,108 @@ window.__ModuleLoader__.load({
     }
 
     /* ------------------------------------------------------------------ *
+     * Root-level voice control surface (Skydive-style, outside any Session)
+     * ------------------------------------------------------------------ */
+
+    function GlobalVoiceFooter(props) {
+      const { wide, t, dictationUi } = props
+      const ctrl = dictationUi.controller
+      const state = React.useSyncExternalStore(ctrl.subscribe, ctrl.getSnapshot, ctrl.getSnapshot)
+      React.useSyncExternalStore(dictationUi.audio.subscribe, dictationUi.audio.getSnapshot, dictationUi.audio.getSnapshot)
+      React.useEffect(() => { ctrl.init() }, [ctrl])
+      React.useEffect(() => { ctrl.poke() })
+      const on = state.enabled === true
+      const label = on ? t('globalStop') : t('globalTrigger')
+      const aria = on ? t('stopAria') : t('globalAria')
+      return h('button', {
+        type: 'button',
+        className: 'dcd-gbtn',
+        'data-on': on ? 'true' : 'false',
+        'aria-pressed': on,
+        'aria-label': aria,
+        title: aria + (state.provider ? ' · ' + state.provider : ''),
+        onClick: () => { void ctrl.primary() },
+      },
+        h(DictationIcon, { on }),
+        wide ? h('span', { className: 'dcd-gbtn-label' }, label) : null,
+        on ? h('span', { className: 'dcd-dot', 'aria-hidden': 'true' }) : null)
+    }
+
+    function GlobalVoiceHud(props) {
+      const { t, dictationUi } = props
+      const ctrl = dictationUi.controller
+      const state = React.useSyncExternalStore(ctrl.subscribe, ctrl.getSnapshot, ctrl.getSnapshot)
+      React.useEffect(() => { ctrl.init() }, [ctrl])
+      if (!state.enabled && !state.enrolling && !state.error && !state.voiceError) return null
+
+      let text = ''
+      let tone = 'info'
+      if (state.error) { text = state.error; tone = 'error' }
+      else if (state.voiceError) { text = state.voiceError; tone = 'error' }
+      else if (state.enrolling) {
+        if (state.enrollSubmitting) text = t('enrollSubmitting')
+        else if (state.phase === 'audio') text = t('waitAudio')
+        else if (state.phase === 'starting') text = t('starting')
+        else {
+          const index = Math.max(0, Math.min(ENROLL_SAMPLE_COUNT - 1, state.enrollIndex || 0))
+          text = t('enrollPrompt', { n: index + 1, prompt: t('prompt' + (index + 1)) })
+        }
+      } else if (state.phase === 'starting') text = t('starting')
+      else if (state.phase === 'audio') text = t('waitAudio')
+      else if (state.phase === 'reply') text = t('waitReply')
+      else if (state.busy > 0) text = t('recognizing')
+      else if (state.interimText || state.heldText) text = t('hearing', { text: state.interimText || state.heldText })
+      else if (state.globalStatus) { text = state.globalStatus; tone = state.globalTone === 'error' ? 'error' : 'info' }
+      else if (state.message) { text = state.message; tone = 'error' }
+      else text = t('globalListening')
+
+      const transcript = String(state.interimText || state.heldText || '')
+      const showHelp = state.phase === 'listening' && !state.enrolling && state.busy === 0
+        && !state.globalStatus && !state.error && !state.voiceError && !state.message
+      return h('div', { className: 'dcd-hud-layer' },
+        h('section', {
+          className: 'dcd-hud',
+          'data-on': state.enabled ? 'true' : 'false',
+          'data-tone': tone,
+          role: 'region',
+          'aria-label': t('globalTrigger'),
+        },
+          h('div', { className: 'dcd-hud-head' },
+            h('span', { className: 'dcd-dot', 'aria-hidden': 'true' }),
+            h('strong', { className: 'dcd-hud-title' }, state.enabled ? t('globalListening') : t('globalTrigger')),
+            state.phase === 'listening'
+              ? h('span', { className: 'dcd-hud-meter', 'aria-hidden': 'true' },
+                  h('span', { style: { width: Math.max(4, Math.round((state.level || 0) * 100)) + '%' } }))
+              : null,
+            state.provider ? h('span', { className: 'dcd-hud-provider' }, state.provider) : null,
+            state.enabled && state.phase === 'listening' && !state.enrolling && state.voiceprint === 'ready'
+              ? h('button', {
+                  type: 'button',
+                  className: 'dcd-hud-action',
+                  title: t('reEnrollAria'),
+                  onClick: () => ctrl.startEnrollment(),
+                }, t('reEnroll'))
+              : null,
+            h('button', {
+              type: 'button',
+              className: 'dcd-hud-stop',
+              onClick: () => ctrl.turnOff(t('cancelled')),
+            }, state.enrolling ? t('cancelEnroll') : (state.enabled ? t('globalStop') : t('dismiss')))),
+          text !== '' ? h('div', { className: 'dcd-hud-status', 'data-error': tone === 'error' ? 'true' : 'false', role: 'status', 'aria-live': 'polite' }, text) : null,
+          transcript !== '' && state.busy === 0 && state.interimText && text !== t('hearing', { text: transcript })
+            ? h('div', { className: 'dcd-hud-transcript' }, t('hearing', { text: transcript })) : null,
+          showHelp ? h('div', { className: 'dcd-hud-help' }, t('globalHelp')) : null))
+    }
+
+    function GlobalVoiceFooterBoundary(props) {
+      return h(DictationBoundary, null, h(GlobalVoiceFooter, props))
+    }
+
+    function GlobalVoiceHudBoundary(props) {
+      return h(DictationBoundary, null, h(GlobalVoiceHud, props))
+    }
+
+    /* ------------------------------------------------------------------ *
      * Styles (only theme tokens; no hard-coded app colours)
      * ------------------------------------------------------------------ */
 
@@ -1629,8 +2011,30 @@ window.__ModuleLoader__.load({
 .dcd-root[data-enrolling="true"] { flex-wrap:wrap; }
 .dcd-root[data-enrolling="true"] .dcd-note { white-space:normal; overflow:visible; text-overflow:clip; max-width:560px; }
 .dcd-note[data-error="true"] { color:var(--dsw-alias-state-error-primary); max-width:520px; white-space:normal; overflow:visible; text-overflow:clip; }
+.dcd-gbtn { display:inline-flex; align-items:center; gap:8px; box-sizing:border-box; width:100%; min-height:32px; padding:4px 8px; border:none; border-radius:7px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:12px; text-align:left; cursor:pointer; white-space:nowrap; }
+.dcd-gbtn:hover { color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-2); }
+.dcd-gbtn:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; }
+.dcd-gbtn[data-on="true"] { color:var(--dsw-alias-brand-primary); }
+.dcd-gbtn[data-on="true"] .dcd-dot { animation:dcd-pulse 1.2s ease-in-out infinite; }
+.dcd-gbtn-label { overflow:hidden; text-overflow:ellipsis; }
+.dcd-hud-layer { position:fixed; top:10px; left:0; right:0; z-index:2147483000; display:flex; justify-content:center; padding:0 16px; pointer-events:none; }
+.dcd-hud { pointer-events:auto; width:min(680px, 100%); box-sizing:border-box; border:1px solid color-mix(in srgb, var(--dsw-alias-label-secondary) 24%, transparent); border-radius:14px; background:var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-layer-2)); box-shadow:0 12px 34px rgba(0,0,0,.26); padding:10px 12px; color:var(--dsw-alias-label-primary); font-size:12px; line-height:1.45; }
+.dcd-hud-head { display:flex; align-items:center; gap:8px; min-width:0; }
+.dcd-hud-title { white-space:nowrap; font-size:12px; }
+.dcd-hud[data-on="true"] .dcd-hud-head .dcd-dot { color:var(--dsw-alias-brand-primary); animation:dcd-pulse 1.2s ease-in-out infinite; }
+.dcd-hud-meter { display:inline-block; width:54px; height:4px; flex:none; overflow:hidden; border-radius:2px; background:var(--dsw-alias-bg-layer-2); }
+.dcd-hud-meter > span { display:block; height:100%; background:var(--dsw-alias-brand-primary); transition:width 80ms linear; }
+.dcd-hud-provider { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dsw-alias-label-secondary); font-size:11px; }
+.dcd-hud-action, .dcd-hud-stop { flex:none; border:none; border-radius:5px; padding:3px 6px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; cursor:pointer; white-space:nowrap; }
+.dcd-hud-stop { margin-left:auto; }
+.dcd-hud-action:hover, .dcd-hud-stop:hover { color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-2); }
+.dcd-hud-action:focus-visible, .dcd-hud-stop:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; }
+.dcd-hud-status { margin-top:5px; color:var(--dsw-alias-label-primary); white-space:pre-wrap; overflow-wrap:anywhere; }
+.dcd-hud-status[data-error="true"] { color:var(--dsw-alias-state-error-primary); }
+.dcd-hud-transcript { margin-top:3px; color:var(--dsw-alias-label-secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dcd-hud-help { margin-top:4px; color:var(--dsw-alias-label-secondary); font-size:11px; opacity:.82; }
 @keyframes dcd-pulse { 0%,100% { opacity:.35 } 50% { opacity:1 } }
-@media (prefers-reduced-motion: reduce) { .dcd-root[data-phase="listening"] .dcd-dot { animation:none; } }
+@media (prefers-reduced-motion: reduce) { .dcd-root[data-phase="listening"] .dcd-dot, .dcd-gbtn[data-on="true"] .dcd-dot, .dcd-hud[data-on="true"] .dcd-hud-head .dcd-dot { animation:none; } }
 `
 
     function installStyles() {
@@ -1645,7 +2049,10 @@ window.__ModuleLoader__.load({
      * Plugin export
      * ------------------------------------------------------------------ */
 
-    const inject = ['slots', 'locale', 'remote', 'uiSession', 'uiSession.sessionStatus', 'connection']
+    const inject = [
+      'slots', 'locale', 'remote', 'connection', 'uiSession', 'uiSession.sessionStatus',
+      'sessions', 'uiWorkspace', 'layout', 'workspaces',
+    ]
 
     function apply(ctx) {
       const audio = createAudioActivity()
@@ -1670,20 +2077,55 @@ window.__ModuleLoader__.load({
       ctx.effect(() => installStyles())
       ctx.inject(['remote.speech', 'slots', 'locale'], (scope) => {
         scope.effect(() => scope.locale.register(NS, { zh: ZH, en: EN }))
-        const services = {
+        const translate = scope.locale.bind(NS)
+        const globalServices = {
           catalog: () => scope.remote.speech.catalog(),
           transcribe: (request, signal) => scope.remote.speech.transcribe(request, signal),
           voiceprint,
           streaming,
-          emotion,
         }
-        scope.slots.inject('conversation.input.right', () => scope.slots.register({
-          name: 'conversation.input.right',
-          id: 'continuous-dictation',
-          order: 30,
+        // One controller lives for the whole page/profile lifetime. Session-scoped
+        // components unmount whenever you switch sessions; a root-scoped voice
+        // surface must keep listening and keep its model state across that switch.
+        const globalEnv = {
+          sessionId: '',
+          current: {
+            input: { phase: 'plain', draft: '', draftRev: 0 },
+            inputActions: {},
+            running: false,
+            audio,
+          },
+        }
+        const controller = new DictationController(globalEnv, globalServices)
+        controller.t = translate
+        const router = createGlobalVoiceRouter({
+          t: translate,
+          sessions: scope.sessions,
+          uiWorkspace: scope.uiWorkspace,
+          workspaces: scope.workspaces,
+          layout: scope.layout,
+          getPluginNavigation: () => (typeof scope.get === 'function' ? scope.get('pluginNavigation') : undefined),
+          onStatus: (text, tone) => controller.set({ globalStatus: text, globalTone: tone || 'info' }),
+          onStop: () => controller.turnOff(controller.t('cancelled')),
+        })
+        controller.resultSink = text => router.handle(text)
+        scope.effect(() => () => controller.dispose())
+        const dictationUi = { audio, services: globalServices, controller, router }
+        scope.slots.inject('sidebar.footer.action', () => scope.slots.register({
+          name: 'sidebar.footer.action',
+          id: 'continuous-dictation-voice',
+          order: 20,
+          label: () => translate('globalTrigger'),
           locale: NS,
-          inject: () => ({ dictationUi: { audio, services } }),
-        }, ContinuousDictation))
+          inject: () => ({ dictationUi }),
+        }, GlobalVoiceFooterBoundary))
+        scope.slots.inject('shell.overlay', () => scope.slots.register({
+          name: 'shell.overlay',
+          id: 'continuous-dictation-hud',
+          order: 20,
+          locale: NS,
+          inject: () => ({ dictationUi }),
+        }, GlobalVoiceHudBoundary))
       })
 
     }
@@ -1695,6 +2137,7 @@ window.__ModuleLoader__.load({
         encodeWave16k, bytesToBase64, toTargetRate, concatFloat32, float32ToPcm16Base64,
         isLikelyComplete, carryIncompleteText, inferTextAnger, resolveEmotion, utteranceBudgetFromCatalog,
         SpeechSegmenter, createAudioActivity, DictationController,
+        interpretGlobalVoiceCommand, createGlobalVoiceRouter,
       },
     }
   },

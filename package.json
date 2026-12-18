@@ -1,11 +1,11 @@
 {
   "name": "dsh-continuous-dictation",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "DSH continuous voice commands: local voiceprint gate, always-on streaming preview, complete-sentence auto-send, and read-aloud echo pause.",
   "scripts": {
-    "test": "node --test tests/vad.test.mjs tests/voiceprint.test.mjs tests/streaming.test.mjs tests/emotion.test.mjs tests/voice-tone.test.mjs",
+    "test": "node --test tests/vad.test.mjs tests/voiceprint.test.mjs tests/streaming.test.mjs tests/emotion.test.mjs tests/voice-tone.test.mjs tests/global.test.mjs",
     "check": "node --check client.js && node --check index.js && node --check voiceprint.js && node --check streaming.js && node --check emotion.js && node --check voice-tone.js && node --check scripts/download-models.mjs && node --check scripts/check-public.mjs",
     "models": "node scripts/download-models.mjs",
     "models:check": "node scripts/download-models.mjs --check",

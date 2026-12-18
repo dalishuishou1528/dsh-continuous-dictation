@@ -18,9 +18,11 @@ The plugin itself does not persist microphone recordings, PCM buffers or transcr
 - The optional streaming Zipformer and the optional tone model run locally. No audio is sent to them over the network at inference time.
 - `scripts/download-models.mjs` makes outbound HTTP requests only to download public model files; it sends no user audio.
 
-## Tone hint: persisted by DSH
+## Voice prompts and the legacy tone hint
 
-After a voiceprint match, the plugin may run SenseVoice's experimental `emotion` field and call `emotion/remember` with session id, label, source and up to the first 160 characters of the transcript. The Host keeps this in memory for 5 minutes per session. However, DSH materializes `systemPrompt.context` as a **persistent runtime-context snapshot in the session history**: it is stored on disk, visible in the collapsed "context injection" area and remains there after the 5-minute TTL expires. Do not treat this as an ephemeral hidden channel. To remove it, delete the corresponding DSH session/history with DSH's own session tools.
+The v0.3 global voice controller sends recognized text through DSH's normal Session API: it becomes a prompt in the current session, or in a newly created session. That text is therefore persisted in the relevant DSH session history under DSH's normal rules; creating a session or sending a prompt leaves those domain records.
+
+The global controller does **not** call the legacy experimental `emotion/remember` tone hint. The Host RPC is still present for backwards compatibility: if another local caller invokes it, the first 160 characters of the supplied text can be materialized by DSH as a persistent runtime-context snapshot in the session history, even after the five-minute memory TTL. To remove such a record, delete the corresponding DSH session/history with DSH's own tools.
 
 ## Cloud speech settings
 

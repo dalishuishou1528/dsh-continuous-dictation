@@ -13,6 +13,7 @@ Supported line: the latest `main` branch, tested with DeepSeek Harness 0.3.0-rc.
 - Cloud ASR receives the matched utterance if the user selected a cloud speech provider. The voiceprint model itself runs locally on CPU and its vectors are never uploaded.
 - Early streaming preview is gated by a rolling local voiceprint check, but after an early match a different overlapping speaker's provisional subtitle can appear before the next candidate. Final sending is gated by the candidate whole-utterance verification; that check can also be wrong.
 - Transcribed text is untrusted input. A spoken prompt or media audio that passes the gate could trigger tool calls. Use DSH approvals/sandboxing; do not weaken them for voice commands.
+- The v0.3 root-level controller can create sessions and send prompts to the current session without per-session clicks. Local commands also open the plugin page, scheduled-tasks page or switch sessions. A false accept therefore affects the whole DSH UI, not just one composer. Stop the global voice from its always-visible HUD or say “停止语音命令” before leaving the microphone.
 - Host RPC endpoints are protected by DSH's authenticated local Connection. They should not be exposed to an untrusted webpage, LAN or public internet. Tone records supplied through `emotion/remember` accept caller-provided session IDs; a compromised local client is outside this plugin's threat model.
 - No network telemetry is added by this plugin. Model downloads are an explicit separate script.
 
