@@ -1,0 +1,1701 @@
+/* global window, document, navigator, AudioContext, HTMLMediaElement, btoa */
+/**
+ * dsh-continuous-dictation — browser half.
+ *
+ * 首次先登记 3 句本机声纹；之后点「语音命令」：浏览器持续采音 → Host 的 14M
+ * 流式 Zipformer 边说边出字 → 0.7 秒 VAD 只做候选；候选时先做 CAM++ 声纹校验
+ * → 通过才调用 DSH speech Remote 做最终识别（本地 SenseVoice / DeepSeek 云端）
+ * → 用文本完整性启发式决定是否说完：未完就把下一段接上，完整才写入并 submit()。
+ * 其他人的声音/低置信/过短音频在声纹校验处丢弃：不显示流式文字、不送当前
+ * speech provider、不落草稿、不发送（本机流式模型在声纹通过前只做临时候选）。
+ *
+ * 点「语音命令」后一直挂着直到手动点「停止语音命令」；助手执行任务时继续听
+ * （可继续发下一条命令）。语音朗读（HTMLMediaElement）期间为避免回声暂停，
+ * 朗读结束后自动恢复；窗口失焦/页面隐藏不再自动停。
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-continuous-dictation',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const NS = 'continuousDictation'
+    const TARGET_RATE = 16000
+    // Short candidate pause for the VAD. It no longer decides to send by itself:
+    // a candidate transcript is only sent after the content completeness check.
+    const LISTEN_PAUSE_MS = 700
+    // Early preview verification only needs the latest few seconds; never keep this
+    // rolling buffer growing while voice commands stay armed in silence.
+    const PREVIEW_MAX_SAMPLES = 6 * TARGET_RATE
+    const VOICEPRINT_CHANNEL = '/dsh-continuous-dictation'
+    const ENROLL_SAMPLE_COUNT = 3
+    const MAX_SPEECH_SECONDS = 45
+
+    /** Derive hard limits from the speech controller's advertised duration/byte limits. */
+    function utteranceBudgetFromCatalog(catalog) {
+      const duration = Number(catalog && catalog.maxDurationSeconds)
+      const maxSeconds = Number.isFinite(duration) && duration > 0 ? duration : 120
+      let maxSamples = Math.floor(maxSeconds * TARGET_RATE)
+      const maxAudioBytes = Number(catalog && catalog.maxAudioBytes)
+      if (Number.isFinite(maxAudioBytes) && maxAudioBytes > 44) {
+        const samplesByBytes = Math.floor(((maxAudioBytes - 44) / 2) * 0.99)
+        maxSamples = Math.min(maxSamples, samplesByBytes)
+      }
+      return {
+        maxSeconds: maxSamples / TARGET_RATE,
+        maxSamples,
+        captureSeconds: Math.max(0.1, Math.min(MAX_SPEECH_SECONDS, maxSamples / TARGET_RATE)),
+      }
+    }
+
+    function newStreamId() {
+      const crypto = window.crypto
+      if (crypto && typeof crypto.randomUUID === 'function') return 'dsh-' + crypto.randomUUID()
+      return 'dsh-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12)
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Localisation
+     * ------------------------------------------------------------------ */
+
+    const ZH = {
+      trigger: '语音命令',
+      startAria: '开始语音命令：只识别已登记的我的声音，实时转写，说完自动发送',
+      stopAria: '停止语音命令',
+      starting: '正在启动并加载本地模型（首次约几秒）…',
+      listeningHint: '在听 · 只认我的声音 · 边说边识别，说完自动发送',
+      hearing: '听到：{text}',
+      streamingStartFailed: '流式识别启动失败：{message}',
+      streamingFeedFailed: '流式识别中断：{message}',
+      recognizing: '正在识别并自动发送…',
+      waitReply: '正在提交上一条 · 稍候继续聆听',
+      waitAudio: '已暂停 · 等语音回复播完后自动恢复',
+      inserted: '已插入并提交发送（{n} 字，由 DSH 完成发送）',
+      sendFailed: '已填入草稿，但自动发送失败：{message}',
+      empty: '没听清（空结果），继续说吧',
+      failed: '识别失败：{message}',
+      writing: '草稿正在变化，稍后自动插入并发送…',
+      notReady: '当前识别器未就绪：{name}（{phase}）',
+      noProvider: '没有可用的语音识别器',
+      serviceUnavailable: '语音识别服务不可用：{message}',
+      micDenied: '麦克风权限被拒绝，请允许使用麦克风后重试',
+      micMissing: '找不到可用的麦克风',
+      micOpenFailed: '无法打开麦克风：{message}',
+      focusLost: '窗口失去焦点，语音命令已停止',
+      pageHidden: '页面已隐藏，语音命令已停止',
+      cancelled: '已停止语音命令',
+      voiceCheck: '正在检查本机声纹…',
+      voiceRetry: '重试声纹检查',
+      voiceMissing: '先登记你的声纹：独自读 3 句，只识别你的声音',
+      voiceNotEnrolled: '声纹尚未登记，已停止语音命令；请先登记声纹',
+      enrollButton: '登记我的声纹',
+      enrollAria: '开始登记我的声纹：独自读 3 句，只接收并保存你的声纹',
+      enrollPrompt: '请独自朗读，停顿后自动收声 · 第 {n}/3 句：{prompt}',
+      prompt1: '我是这个账号的唯一使用者，请只识别我一个人的声音。',
+      prompt2: '今天由我用语音发送命令，请不要记录其他人的声音。',
+      prompt3: '请记住我的声纹，只允许我本人使用语音命令。',
+      enrollSubmitting: '正在提取声纹…',
+      enrollSaved: '声纹已登记：之后只接收你的声音 · 点「语音命令」开始',
+      enrollFailed: '声纹登记失败：{message}',
+      enrollInconsistent: '三次录音的声音不一致，可能混入了其他人的声音，请独自重录。',
+      cancelEnroll: '取消登记声纹',
+      reEnroll: '重录声纹',
+      reEnrollAria: '重新登记我的声纹',
+      voiceIgnoredOther: '没对上你的声纹（{score}/{threshold}），未送识别；是你请再说一遍',
+      voiceIgnoredLow: '声纹分 {score} 略低（门槛 {threshold}），未送识别；再说一遍试试',
+      voiceIgnoredShort: '声音太短，已忽略（未送识别）',
+      voiceCheckFailed: '声纹校验失败：{message}',
+      voiceUnavailable: '声纹服务不可用：{message}',
+      tooLong: '这段语音超过安全时长/大小上限，已取消；请分句后再说一次',
+    }
+
+    const EN = {
+      trigger: 'Voice command',
+      startAria: 'Start voice commands: only your enrolled voice is accepted; live transcription, sends when the sentence is complete',
+      stopAria: 'Stop voice commands',
+      starting: 'Starting and loading local models (first time can take a few seconds)…',
+      listeningHint: 'Listening · only your voice · live transcription, sends when complete',
+      hearing: 'Hearing: {text}',
+      streamingStartFailed: 'Streaming recogniser failed to start: {message}',
+      streamingFeedFailed: 'Streaming recogniser interrupted: {message}',
+      recognizing: 'Recognising and sending…',
+      waitReply: 'Sending the previous command · listening resumes right after',
+      waitAudio: 'Paused · resumes after the spoken reply ends',
+      inserted: 'Inserted and submitted for sending ({n} characters; delivery is handled by DSH)',
+      sendFailed: 'Inserted into the draft, but automatic send failed: {message}',
+      empty: 'Nothing was recognised; keep speaking',
+      failed: 'Transcription failed: {message}',
+      writing: 'Draft is changing; it will be inserted and sent automatically…',
+      notReady: 'The selected recogniser is not ready: {name} ({phase})',
+      noProvider: 'No speech recogniser is available',
+      serviceUnavailable: 'Speech recognition is unavailable: {message}',
+      micDenied: 'Microphone permission was denied; allow microphone access and retry',
+      micMissing: 'No usable microphone was found',
+      micOpenFailed: 'Could not open the microphone: {message}',
+      focusLost: 'Window lost focus; voice commands stopped',
+      pageHidden: 'Page hidden; voice commands stopped',
+      cancelled: 'Voice commands stopped',
+      voiceCheck: 'Checking the local voiceprint…',
+      voiceRetry: 'Retry voiceprint check',
+      voiceMissing: 'Enroll your voiceprint first: read 3 sentences alone; only your voice will be accepted',
+      voiceNotEnrolled: 'Voiceprint is not enrolled; voice commands stopped. Enroll first.',
+      enrollButton: 'Enroll my voice',
+      enrollAria: 'Enroll my voiceprint: read 3 sentences alone; only your voiceprint will be saved',
+      enrollPrompt: 'Read alone, then pause · sentence {n}/3: {prompt}',
+      prompt1: 'I am the only user of this account. Please recognize only my voice.',
+      prompt2: 'Today I will send commands with my voice. Do not record other people.',
+      prompt3: 'Remember my voiceprint. Only I may use voice commands.',
+      enrollSubmitting: 'Extracting voiceprint…',
+      enrollSaved: 'Voiceprint enrolled: only your voice will be accepted · click “Voice command” to start',
+      enrollFailed: 'Voiceprint enrollment failed: {message}',
+      enrollInconsistent: 'The three recordings do not sound like the same person. Re-record alone.',
+      cancelEnroll: 'Cancel enrollment',
+      reEnroll: 'Re-enroll voiceprint',
+      reEnrollAria: 'Re-enroll my voiceprint',
+      voiceIgnoredOther: 'Voiceprint miss ({score}/{threshold}); not sent. Repeat if this was you.',
+      voiceIgnoredLow: 'Voiceprint score {score} is just below {threshold}; not sent. Try again.',
+      voiceIgnoredShort: 'Audio too short; ignored (not sent for recognition)',
+      voiceCheckFailed: 'Voiceprint verification failed: {message}',
+      voiceUnavailable: 'Voiceprint service unavailable: {message}',
+      tooLong: 'Utterance exceeded the safe length/size limit and was discarded; please say it in shorter sentences',
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Small pure helpers (exported as __test so the same code is tested)
+     * ------------------------------------------------------------------ */
+
+    function encodeWave16k(samples) {
+      const bytes = new Uint8Array(44 + samples.length * 2)
+      const view = new DataView(bytes.buffer)
+      const text = (at, value) => { for (let i = 0; i < value.length; i++) bytes[at + i] = value.charCodeAt(i) }
+      text(0, 'RIFF'); view.setUint32(4, bytes.length - 8, true); text(8, 'WAVE'); text(12, 'fmt ')
+      view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+      view.setUint32(24, TARGET_RATE, true); view.setUint32(28, TARGET_RATE * 2, true)
+      view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data')
+      view.setUint32(40, samples.length * 2, true)
+      for (let i = 0; i < samples.length; i++) {
+        const value = Math.max(-1, Math.min(1, samples[i]))
+        view.setInt16(44 + i * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true)
+      }
+      return bytes
+    }
+
+    function bytesToBase64(bytes) {
+      let text = ''
+      for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192))
+      return btoa(text)
+    }
+
+    /** Linear interpolation is adequate for speech; at 16 kHz the input is already exact. */
+    function toTargetRate(samples, rate) {
+      if (rate === TARGET_RATE) return samples
+      const length = Math.max(1, Math.floor(samples.length * TARGET_RATE / rate))
+      const out = new Float32Array(length)
+      const step = rate / TARGET_RATE
+      const last = samples.length - 1
+      for (let i = 0; i < length; i++) {
+        const pos = i * step
+        const i0 = Math.floor(pos)
+        const frac = pos - i0
+        const a = samples[Math.min(i0, last)]
+        const b = samples[Math.min(i0 + 1, last)]
+        out[i] = a + (b - a) * frac
+      }
+      return out
+    }
+
+    function concatFloat32(chunks) {
+      let total = 0
+      for (const chunk of chunks) total += chunk.length
+      const out = new Float32Array(total)
+      let at = 0
+      for (const chunk of chunks) { out.set(chunk, at); at += chunk.length }
+      return out
+    }
+
+    /** PCM16 little-endian base64 without a WAV header (what the streaming Host API expects). */
+    function float32ToPcm16Base64(samples) {
+      const bytes = new Uint8Array(samples.length * 2)
+      const view = new DataView(bytes.buffer)
+      for (let i = 0; i < samples.length; i += 1) {
+        const value = Math.max(-1, Math.min(1, samples[i]))
+        view.setInt16(i * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true)
+      }
+      return bytesToBase64(bytes)
+    }
+
+    /**
+     * Content-based end-of-turn cue, used only after a short VAD candidate pause.
+     * We intentionally do NOT send just because N seconds of silence elapsed:
+     *  - a trailing comma / connector / function word means "still going", even if ASR
+     *    appended a full stop to the clipped audio;
+     *  - a sentence-final question particle or ordinary final word reads as complete.
+     * The heuristic is deliberately conservative about ending mid-clause; a safety
+     * fallback (max utterance duration) still exists in the controller.
+     */
+    const INCOMPLETE_TAIL = /(?:的|地|得|和|与|及|或|跟|同|而|但|但是|不过|因为|所以|如果|要是|那么|然后|而且|并且|或者|还有|以及|比如|例如|像是|把|被|给|让|向|从|到|在|于|为|是|有|想|要|请|帮|帮我|给我|这个|那个|这些|那些|这样|那样|一个|一种|一些|几个|什么|怎么|为什么|哪|哪里|哪个|谁|多少|几|第|之|的时候|的话|等|等等|呃|嗯|额)$/
+    function isLikelyComplete(text) {
+      let t = String(text || '').trim()
+      if (!t) return false
+      if (/[，,、；;：:]$/.test(t)) return false
+      t = t.replace(/[。！？!?…\s"'“”‘’]+$/g, '')
+      if (t.length < 2) return false
+      if (/^(好的|好吧|行吧|是啊|对的|好吧)$/.test(t)) return true
+      if (/[吗呢吧嘛么哈呀啊哦哇呐啦]$/.test(t)) return true
+      if (INCOMPLETE_TAIL.test(t)) return false
+      return true
+    }
+
+    /** When an incomplete candidate is carried over, drop an ASR-added full stop; keep commas. */
+    function carryIncompleteText(text) {
+      return String(text || '').trim().replace(/[。！？!?…]+$/g, '').trim()
+    }
+
+    /**
+     * The acoustic SER model can answer NEUTRAL for naturalistic anger. Add a
+     * conservative generic text-anger cue so clear expressions are not labelled
+     * calm. Returns 'angry' or null; this is a rough hint, not a lie detector.
+     */
+    function inferTextAnger(text) {
+      const t = String(text || '')
+      let score = 0
+      if (/我(?:现在|就是|真的|真|很|好|太|特别|超级|十分|非常|实在|有点|有一点|真他妈的|他妈的|他妈){0,3}(?:生气|愤怒|火大|气炸|气死|恼火|烦死)/.test(t)) score += 4
+      if (/(?:气死我了|气死了|太气人|气炸了|无语了|服了|受够了|受不了了|烦死了)/.test(t)) score += 4
+      if (/(?:无语|受够|受不了|烦死|烦人|离谱|荒唐|胡扯|瞎搞|乱来|敷衍|搞什么|什么玩意|凭什么|他妈|妈的|tmd|fuck|shit|pissed|furious|angry)/i.test(t)) score += 2
+      const excls = (t.match(/[!！]/g) || []).length
+      if (excls >= 2) score += 2
+      else if (excls === 1) score += 1
+      if (/[?？]/.test(t) && /(?:有没有|会不会|是不是|到底)/.test(t)) score += 1
+      return score >= 3 ? 'angry' : null
+    }
+
+    /** Audio model first; a clear text-anger cue overrides only its neutral/unknown/missing result. */
+    function resolveEmotion(audioEmotion, text) {
+      const textAnger = inferTextAnger(text)
+      if (textAnger === 'angry') {
+        if (!audioEmotion || audioEmotion.label === 'neutral' || audioEmotion.label === 'unknown') {
+          return { ...(audioEmotion || {}), label: 'angry', zh: '愤怒', source: 'text' }
+        }
+      }
+      return audioEmotion
+    }
+
+    function errorMessage(error) {
+      if (error === undefined || error === null) return '未知错误'
+      if (typeof error === 'string') return error
+      if (typeof error.message === 'string' && error.message !== '') return error.message
+      if (typeof error.reason === 'string' && error.reason !== '') return error.reason
+      try { return JSON.stringify(error).slice(0, 300) } catch (_) { return String(error) }
+    }
+
+    function remoteErrorText(error) {
+      if (error === undefined || error === null) return '未知错误'
+      const details = error.details || {}
+      const code = details.code || error.code || ''
+      const message = typeof error.message === 'string' && error.message !== '' ? error.message : ''
+      return message || String(code) || '未知错误'
+    }
+
+    function voiceErrorCode(error) {
+      if (!error || typeof error !== 'object') return ''
+      return (typeof error.code === 'string' && error.code)
+        || (error.details && typeof error.details.code === 'string' && error.details.code)
+        || ''
+    }
+
+    /** Minimal client for the local voiceprint RPC channel exposed by index.js. */
+    function createVoiceRpc(connection) {
+      return async (endpoint, payload = {}) => {
+        let raw
+        try {
+          raw = await connection.rpc.call(VOICEPRINT_CHANNEL, endpoint, payload)
+        } catch (error) {
+          const failure = new Error(errorMessage(error))
+          failure.code = 'voiceprint/transport'
+          throw failure
+        }
+        if (!raw || typeof raw !== 'object' || raw.ok !== true) {
+          const info = raw && typeof raw === 'object' && raw.error && typeof raw.error === 'object' ? raw.error : {}
+          const failure = new Error(
+            typeof info.message === 'string' && info.message !== '' ? info.message : '声纹服务返回失败',
+          )
+          failure.code = typeof info.code === 'string' && info.code !== '' ? info.code : 'voiceprint/rpc'
+          throw failure
+        }
+        return raw.value
+      }
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Energy VAD segmenter
+     * ------------------------------------------------------------------ */
+
+    class SpeechSegmenter {
+      constructor(options) {
+        this.rate = options.sampleRate
+        this.onSegment = options.onSegment
+        this.onLevel = options.onLevel || null
+        this.frameSize = Math.max(1, Math.round(this.rate * 0.02))
+        this.pauseSamples = Math.round(options.pauseMs * this.rate / 1000)
+        this.preSamples = Math.round(options.preRollMs * this.rate / 1000)
+        this.tailSamples = Math.round(200 * this.rate / 1000)
+        this.minVoicedSamples = Math.round(options.minSpeechMs * this.rate / 1000)
+        this.minVoicedFrames = Math.max(1, Math.ceil(this.minVoicedSamples / this.frameSize))
+        this.maxSamples = Math.round(options.maxSeconds * this.rate)
+        this.pending = new Float32Array(this.frameSize)
+        this.pendingLength = 0
+        this.preBlocks = []
+        this.preLength = 0
+        this.blocks = []
+        this.length = 0
+        this.lastVoiceAt = 0
+        this.silence = 0
+        this.voicedFrames = 0
+        this.speechRun = 0
+        this.noise = 0.004
+        this.lastLevelAt = 0
+        this.speaking = false
+        this._frame = this._frame.bind(this)
+      }
+
+      push(chunk) {
+        let offset = 0
+        while (offset < chunk.length) {
+          const take = Math.min(this.frameSize - this.pendingLength, chunk.length - offset)
+          this.pending.set(chunk.subarray(offset, offset + take), this.pendingLength)
+          this.pendingLength += take
+          offset += take
+          if (this.pendingLength === this.frameSize) {
+            const frame = this.pending
+            this.pending = new Float32Array(this.frameSize)
+            this.pendingLength = 0
+            this._frame(frame)
+          }
+        }
+      }
+
+      _frame(frame) {
+        let sum = 0
+        for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i]
+        const rms = Math.sqrt(sum / frame.length)
+        const now = Date.now()
+        if (this.onLevel && now - this.lastLevelAt >= 80) {
+          this.lastLevelAt = now
+          this.onLevel(rms)
+        }
+        const threshold = Math.max(0.006, Math.min(0.06, this.noise * 2.5))
+
+        if (!this.speaking) {
+          if (rms < threshold) this.noise = Math.max(0.001, this.noise * 0.97 + rms * 0.03)
+          this.preBlocks.push(frame.slice())
+          this.preLength += frame.length
+          while (this.preBlocks.length > 1 && this.preLength > this.preSamples) {
+            this.preLength -= this.preBlocks.shift().length
+          }
+          if (rms > threshold) this.speechRun += 1
+          else this.speechRun = 0
+          if (this.speechRun >= 3) {
+            this.speaking = true
+            this.blocks = this.preBlocks.slice()
+            this.length = this.preLength
+            this.lastVoiceAt = this.length
+            this.silence = 0
+            this.voicedFrames = 3
+            this.preBlocks = []
+            this.preLength = 0
+            this.speechRun = 0
+          }
+          return
+        }
+
+        this.blocks.push(frame.slice())
+        this.length += frame.length
+        if (rms > threshold) {
+          this.lastVoiceAt = this.length
+          this.silence = 0
+          this.voicedFrames += 1
+        } else {
+          this.silence += frame.length
+        }
+        if (this.silence >= this.pauseSamples) this.finish()
+        else if (this.length >= this.maxSamples) this.finish()
+      }
+
+      finish() {
+        const keep = Math.min(this.length, this.lastVoiceAt + this.tailSamples)
+        // Count only genuinely voiced frames: `lastVoiceAt` includes the 300 ms pre-roll and
+        // is a position, not a speech-duration counter.
+        const enough = this.voicedFrames >= this.minVoicedFrames
+        let segment = null
+        if (enough && keep > 0) {
+          segment = new Float32Array(keep)
+          let offset = 0
+          for (const block of this.blocks) {
+            if (offset >= keep) break
+            const take = Math.min(block.length, keep - offset)
+            segment.set(block.subarray(0, take), offset)
+            offset += take
+          }
+        }
+        this.speaking = false
+        this.blocks = []
+        this.length = 0
+        this.lastVoiceAt = 0
+        this.silence = 0
+        this.voicedFrames = 0
+        this.speechRun = 0
+        this.preBlocks = []
+        this.preLength = 0
+        if (segment !== null) {
+          try { this.onSegment(segment, this.rate) } catch (error) {
+            console.error('[continuous-dictation] onSegment failed', error)
+          }
+        }
+      }
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Microphone capture: Web Audio raw samples → segmenter
+     * ------------------------------------------------------------------ */
+
+    class ContinuousCapture {
+      constructor(options) {
+        this.options = options
+        this.stopped = false
+        this.active = false
+        this.stream = null
+        this.context = null
+        this.source = null
+        this.node = null
+      }
+
+      async start() {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+          throw new Error('此环境不支持麦克风录音')
+        }
+        let stream
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+            },
+            video: false,
+          })
+        } catch (error) {
+          if (error && error.name === 'NotAllowedError') throw new Error('DSH_MIC_DENIED')
+          if (error && (error.name === 'NotFoundError' || error.name === 'OverconstrainedError')) throw new Error('DSH_MIC_MISSING')
+          throw new Error('DSH_MIC_FAILED:' + errorMessage(error))
+        }
+        if (this.stopped) { stream.getTracks().forEach(track => track.stop()); return }
+        this.stream = stream
+        try {
+          let context
+          try { context = new AudioContext({ sampleRate: TARGET_RATE }) }
+          catch (_) { context = new AudioContext() }
+          this.context = context
+          const rate = context.sampleRate || TARGET_RATE
+          const segmenter = new SpeechSegmenter({
+            sampleRate: rate,
+            pauseMs: this.options.pauseMs,
+            preRollMs: this.options.preRollMs,
+            minSpeechMs: this.options.minSpeechMs,
+            maxSeconds: this.options.maxSeconds,
+            onSegment: this.options.onSegment,
+            onLevel: this.options.onLevel,
+          })
+          this.segmenter = segmenter
+          this.source = context.createMediaStreamSource(stream)
+          const node = context.createScriptProcessor(2048, 1, 1)
+          this.node = node
+          node.onaudioprocess = (event) => {
+            if (this.stopped) return
+            const chunk = event.inputBuffer.getChannelData(0)
+            try {
+              if (typeof this.options.onAudio === 'function') this.options.onAudio(chunk, rate)
+            } catch (error) {
+              console.error('[continuous-dictation] streaming audio callback failed', error)
+            }
+            try { segmenter.push(chunk) } catch (error) {
+              console.error('[continuous-dictation] audio callback failed', error)
+            }
+          }
+          this.source.connect(node)
+          node.connect(context.destination)
+          try { await context.resume() } catch (_) { /* Electron may already be running */ }
+          if (this.stopped) { this.stop(); return }
+          this.active = true
+        } catch (error) {
+          this.stop()
+          throw error
+        }
+      }
+
+      stop() {
+        if (this.stopped) return
+        this.stopped = true
+        this.active = false
+        try { if (this.node) { this.node.onaudioprocess = null; this.node.disconnect() } } catch (_) { /* already gone */ }
+        try { if (this.source) this.source.disconnect() } catch (_) { /* already gone */ }
+        try { if (this.stream) this.stream.getTracks().forEach(track => track.stop()) } catch (_) { /* already gone */ }
+        try { if (this.context && this.context.state !== 'closed') void this.context.close().catch(() => {}) } catch (_) { /* already closed */ }
+        this.node = null
+        this.source = null
+        this.stream = null
+        this.context = null
+        this.segmenter = null
+      }
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Audio activity: is any HTML media element currently playing?
+     * Used to pause while assistant reply audio is playing.
+     * ------------------------------------------------------------------ */
+
+    function createAudioActivity() {
+      let snapshot = { active: false }
+      const listeners = new Set()
+      const tracked = new Set()
+      const hooked = new Set()
+      const mediaEvents = ['play', 'playing', 'pause', 'ended', 'emptied', 'error', 'volumechange']
+
+      const compute = () => {
+        let active = false
+        for (const el of [...tracked]) {
+          // Muted or silent HTML media is not speech; do not pause for it.
+          if (el.ended || el.paused || el.muted || el.volume === 0) tracked.delete(el)
+          else active = true
+        }
+        if (active !== snapshot.active) {
+          snapshot = { active }
+          for (const listener of [...listeners]) {
+            try { listener() } catch (_) { /* listener isolation */ }
+          }
+        }
+      }
+
+      /** Detached Audio elements may not reach document-level capture listeners,
+       *  so play() is also observed directly. */
+      const onElementEvent = (event) => {
+        const el = event.target
+        if (!el || typeof el.paused !== 'boolean' || typeof el.play !== 'function') return
+        if ((event.type === 'play' || event.type === 'playing' || event.type === 'volumechange')
+          && !el.paused && !el.muted && el.volume > 0) tracked.add(el)
+        compute()
+      }
+      const hook = (el) => {
+        if (hooked.has(el)) return
+        hooked.add(el)
+        for (const type of mediaEvents) el.addEventListener(type, onElementEvent)
+      }
+      const onDocumentEvent = (event) => {
+        const el = event.target
+        if (!el || typeof el.paused !== 'boolean' || typeof el.play !== 'function') return
+        hook(el)
+        if ((event.type === 'play' || event.type === 'playing' || event.type === 'volumechange')
+          && !el.paused && !el.muted && el.volume > 0) tracked.add(el)
+        compute()
+      }
+
+      for (const type of mediaEvents) document.addEventListener(type, onDocumentEvent, true)
+
+      const media = typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement : null
+      const originalPlay = media === null ? null : media.prototype.play
+      const patchedPlay = media === null ? null : function (...args) {
+        let result
+        try {
+          hook(this)
+          tracked.add(this)
+          compute()
+        } catch (_) { /* never interfere with playback */ }
+        result = originalPlay.apply(this, args)
+        try {
+          if (!this.paused && !this.muted && this.volume > 0) tracked.add(this)
+          compute()
+        } catch (_) { /* never interfere with playback */ }
+        return result
+      }
+      if (media !== null) media.prototype.play = patchedPlay
+
+      return {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+        dispose: () => {
+          for (const type of mediaEvents) document.removeEventListener(type, onDocumentEvent, true)
+          if (media !== null && media.prototype.play === patchedPlay) media.prototype.play = originalPlay
+          for (const el of hooked) for (const type of mediaEvents) el.removeEventListener(type, onElementEvent)
+          hooked.clear()
+          listeners.clear()
+          tracked.clear()
+        },
+      }
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Controller: one per session-scope component
+     * ------------------------------------------------------------------ */
+
+    class DictationController {
+      constructor(env, services) {
+        this.env = env
+        this.services = services
+        this.listeners = new Set()
+        this.snapshot = {
+          enabled: false, phase: 'off', message: '', error: null,
+          busy: 0, level: 0, lastText: '', provider: '',
+          voiceprint: 'loading', voiceError: '', enrolling: false,
+          enrollIndex: 0, enrollSubmitting: false, interimText: '', heldText: '',
+        }
+        this.on = false
+        this.mode = null
+        this.epoch = 0
+        this.capture = null
+        this.pendingStart = null
+        this.busy = 0
+        this.abort = null
+        this.chain = Promise.resolve()
+        this.pendingTexts = []
+        this.timer = null
+        this.notBefore = 0
+        this.catalog = null
+        this.enrollSamples = []
+        this.enrollSubmitting = false
+        this.voiceInit = false
+        this.voiceLoading = false
+        this.prevRunning = !!env.current.running
+        this.prevAudio = !!(env.current.audio && env.current.audio.active)
+        this.utteranceAudio = []
+        this.utteranceText = ''
+        this.streamReady = false
+        this.streamBuffer = []
+        this.streamBufferLen = 0
+        this.streamChain = Promise.resolve()
+        this.streamGen = 0
+        this.streamId = ''
+        this.utteranceSeq = 0
+        this.utteranceBudget = utteranceBudgetFromCatalog({ maxDurationSeconds: 120, maxAudioBytes: 4 * 1024 * 1024 })
+        this.voiceConfirmed = false
+        this.streamText = ''
+        this.previewAudio = []
+        this.previewSamples = 0
+        this.previewTotalSamples = 0
+        this.nextPreviewVerifyAt = 16000
+        this.previewVerifyInFlight = false
+        this.subscribe = (listener) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+        this.getSnapshot = () => this.snapshot
+      }
+
+      set(patch) {
+        let changed = false
+        for (const key of Object.keys(patch)) {
+          if (this.snapshot[key] !== patch[key]) { changed = true; break }
+        }
+        if (!changed) return
+        this.snapshot = { ...this.snapshot, ...patch }
+        for (const listener of [...this.listeners]) {
+          try { listener() } catch (_) { /* listener isolation */ }
+        }
+      }
+
+      hasWork() {
+        return this.capture !== null || this.pendingStart !== null || this.busy > 0 || this.pendingTexts.length > 0
+      }
+
+      cancelWork() {
+        this.epoch += 1
+        if (this.abort) { try { this.abort.abort() } catch (_) {} this.abort = null }
+        if (this.capture) { try { this.capture.stop() } catch (_) {} this.capture = null }
+        this.pendingStart = null
+        this.busy = 0
+        this.pendingTexts = []
+        this.chain = Promise.resolve()
+        this.clearUtterance()
+      }
+
+      scheduleStreamReset() {
+        const streaming = this.services && this.services.streaming
+        if (!streaming) return
+        const streamId = this.streamId
+        const chain = this.streamChain || Promise.resolve()
+        this.streamChain = chain
+          .then(() => streaming.reset(streamId))
+          .catch((error) => { console.error('[continuous-dictation] streaming reset failed', error) })
+      }
+
+      /**
+       * End the current utterance. `keepStream` is used after a successful send:
+       * capture is still running, so the next utterance must remain streamable
+       * while the Host recogniser is reset for it.
+       */
+      clearUtterance(keepStream = false) {
+        const streaming = this.streamReady
+        this.streamGen += 1
+        this.utteranceSeq += 1
+        this.utteranceAudio = []
+        this.utteranceText = ''
+        this.voiceConfirmed = false
+        this.streamText = ''
+        this.streamBuffer = []
+        this.streamBufferLen = 0
+        this.previewAudio = []
+        this.previewSamples = 0
+        this.previewTotalSamples = 0
+        this.nextPreviewVerifyAt = 16000
+        this.previewVerifyInFlight = false
+        this.streamReady = keepStream === true && streaming === true
+        this.scheduleStreamReset()
+        this.set({ interimText: '', heldText: '' })
+      }
+
+      /** Discard this utterance but keep listening/streaming (e.g. voiceprint miss or empty ASR result). */
+      discardUtterance() {
+        this.streamGen += 1
+        this.utteranceSeq += 1
+        this.utteranceAudio = []
+        this.utteranceText = ''
+        this.voiceConfirmed = false
+        this.streamText = ''
+        this.streamBuffer = []
+        this.streamBufferLen = 0
+        this.previewAudio = []
+        this.previewSamples = 0
+        this.previewTotalSamples = 0
+        this.nextPreviewVerifyAt = 16000
+        this.previewVerifyInFlight = false
+        this.scheduleStreamReset()
+        this.set({ interimText: '', heldText: '' })
+      }
+
+      init() {
+        if (this.voiceInit) return
+        this.voiceInit = true
+        void this.refreshVoiceprint()
+      }
+
+      async refreshVoiceprint() {
+        if (this.voiceLoading) return this.snapshot.voiceprint
+        this.voiceLoading = true
+        this.set({ voiceprint: 'loading', voiceError: '' })
+        let next = 'error'
+        try {
+          if (!this.services.voiceprint) throw new Error('host voiceprint channel unavailable')
+          const status = await this.services.voiceprint.status()
+          next = status && status.exists === true ? 'ready' : 'missing'
+        } catch (error) {
+          next = 'error'
+          this.set({ voiceprint: 'error', voiceError: this.t('voiceUnavailable', { message: errorMessage(error) }) })
+        } finally {
+          this.voiceLoading = false
+        }
+        if (next !== 'error') this.set({ voiceprint: next, voiceError: '' })
+        return next
+      }
+
+      voiceMessage(error) {
+        if (voiceErrorCode(error) === 'voiceprint/inconsistent') return this.t('enrollInconsistent')
+        if (voiceErrorCode(error) === 'voiceprint/not-enrolled') return this.t('voiceNotEnrolled')
+        return errorMessage(error)
+      }
+
+      /** One button, four states: enroll / listening / stop / retry. */
+      async primary() {
+        if (this.on) { this.turnOff(); return }
+        if (this.snapshot.voiceprint === 'loading') return
+        if (this.snapshot.voiceprint === 'error') {
+          const next = await this.refreshVoiceprint()
+          if (next === 'ready') { this.turnOn(); return }
+          if (next === 'missing') { this.startEnrollment(); return }
+          return
+        }
+        if (this.snapshot.voiceprint === 'ready') { this.turnOn(); return }
+        if (this.snapshot.voiceprint === 'missing') { this.startEnrollment(); return }
+      }
+
+      turnOn() {
+        if (this.on) return
+        if (this.snapshot.voiceprint !== 'ready') {
+          this.set({ voiceError: this.t('voiceNotEnrolled') })
+          return
+        }
+        this.on = true
+        this.mode = 'listen'
+        this.epoch += 1
+        this.notBefore = 0
+        const cur = this.env.current
+        this.prevRunning = !!cur.running
+        this.prevAudio = !!(cur.audio && cur.audio.active)
+        this.catalog = null
+        this.enrollSamples = []
+        this.enrollSubmitting = false
+        this.set({
+          enabled: true, phase: 'starting', error: null, message: '', busy: 0, level: 0, provider: '',
+          voiceError: '', enrolling: false, enrollIndex: 0, enrollSubmitting: false,
+        })
+        if (this.timer === null) this.timer = window.setInterval(() => this.tick(), 200)
+        this.tick()
+      }
+
+      startEnrollment() {
+        if (this.on) this.turnOff()
+        this.on = true
+        this.mode = 'enroll'
+        this.epoch += 1
+        this.notBefore = 0
+        this.catalog = null
+        this.enrollSamples = []
+        this.enrollSubmitting = false
+        this.prevRunning = !!this.env.current.running
+        this.prevAudio = !!(this.env.current.audio && this.env.current.audio.active)
+        this.set({
+          enabled: true, phase: 'starting', error: null, message: '', busy: 0, level: 0, provider: '',
+          voiceError: '', enrolling: true, enrollIndex: 0, enrollSubmitting: false,
+        })
+        if (this.timer === null) this.timer = window.setInterval(() => this.tick(), 200)
+        this.tick()
+      }
+
+      turnOff(message) {
+        this.on = false
+        this.mode = null
+        if (this.timer !== null) { window.clearInterval(this.timer); this.timer = null }
+        this.cancelWork()
+        this.enrollSamples = []
+        this.enrollSubmitting = false
+        this.set({
+          enabled: false, phase: 'off', message: typeof message === 'string' ? message : '', error: null,
+          busy: 0, level: 0, enrolling: false, enrollIndex: 0, enrollSubmitting: false,
+        })
+      }
+
+      enrollPromptText(index) {
+        const n = Math.max(0, Math.min(ENROLL_SAMPLE_COUNT - 1, index)) + 1
+        return this.t('enrollPrompt', { n, prompt: this.t('prompt' + n) })
+      }
+
+      interrupt(message) { if (this.on && !this.enrollSubmitting) this.turnOff(message) }
+
+      /** Called after every React render; detects status edge transitions. */
+      poke() {
+        const cur = this.env.current
+        const running = !!cur.running
+        const audio = !!(cur.audio && cur.audio.active)
+        if (running !== this.prevRunning) {
+          // Assistant running is not a reason to stop listening any more: the user wants
+          // to be able to issue the next command while the previous one is being executed.
+          if (running) this.notBefore = 0
+          this.prevRunning = running
+        }
+        if (audio !== this.prevAudio) {
+          if (audio) {
+            if (this.hasWork()) this.cancelWork()
+          } else {
+            this.notBefore = Math.max(this.notBefore, Date.now() + 600)
+          }
+          this.prevAudio = audio
+        }
+        if (this.on) this.tick()
+      }
+
+      tick() {
+        if (!this.on) return
+        if (this.enrollSubmitting) return
+        const cur = this.env.current
+        // `running` deliberately is NOT part of the block: stay listening while the
+        // assistant works. Only a transient submit lock (input.phase) or TTS playback pause us.
+        const hard = cur.input.phase !== 'plain'
+        const audio = !!(cur.audio && cur.audio.active)
+        const blocked = hard || audio || Date.now() < this.notBefore
+
+        if (blocked) {
+          const phase = hard ? 'reply' : 'audio'
+          if (this.hasWork()) this.cancelWork()
+          this.set({ phase, level: 0, busy: 0, message: '' })
+          return
+        }
+
+        if (this.snapshot.phase !== 'listening' && this.snapshot.phase !== 'starting') this.set({ phase: 'starting' })
+        if (this.capture === null && this.pendingStart === null) void this.startCapture()
+        if (this.mode === 'listen') this.flushPending()
+      }
+
+      async startCapture() {
+        if (this.capture !== null || this.pendingStart !== null || !this.on) return
+        const attempt = { epoch: this.epoch }
+        this.pendingStart = attempt
+        try {
+          let cap
+          let providerLabel = ''
+          if (this.mode === 'enroll') {
+            cap = new ContinuousCapture({
+              pauseMs: 900,
+              preRollMs: 200,
+              minSpeechMs: 700,
+              maxSeconds: 20,
+              onSegment: (samples, rate) => this.handleSegment(samples, rate),
+              onLevel: (rms) => this.handleLevel(rms),
+            })
+          } else {
+            const result = await this.services.catalog()
+            if (this.pendingStart !== attempt || this.epoch !== attempt.epoch || !this.on || this.mode !== 'listen') return
+            if (!result || result.ok !== true) throw new Error('DSH_SERVICE:' + remoteErrorText(result && result.error))
+            const catalog = result.value
+            const provider = (catalog.providers || []).find(p => p.id === catalog.selection.providerId)
+            if (!provider) throw new Error('DSH_NO_PROVIDER')
+            const prep = provider.preparation && provider.preparation.phase
+            if (!(prep === 'ready' || prep === 'standby' || prep === 'waking')) throw new Error('DSH_NOT_READY:' + provider.name + ':' + prep)
+            this.catalog = catalog
+            providerLabel = (provider.location === 'cloud' ? '云端' : '本地') + ' · ' + provider.name
+            this.utteranceBudget = utteranceBudgetFromCatalog(catalog)
+            cap = new ContinuousCapture({
+              pauseMs: LISTEN_PAUSE_MS,
+              preRollMs: 300,
+              minSpeechMs: 300,
+              maxSeconds: this.utteranceBudget.captureSeconds,
+              onSegment: (samples, rate) => this.handleSegment(samples, rate),
+              onLevel: (rms) => this.handleLevel(rms),
+              onAudio: (samples, rate) => this.handleAudioChunk(samples, rate),
+            })
+          }
+          if (this.pendingStart !== attempt || this.epoch !== attempt.epoch || !this.on || this.capture !== null) {
+            try { cap.stop() } catch (_) {}
+            return
+          }
+          if (this.mode === 'listen') {
+            // Finish any queued resets from the previous capture before starting a fresh stream.
+            await this.streamChain.catch(() => {})
+            this.streamGen += 1
+            this.streamId = newStreamId()
+            this.streamBuffer = []
+            this.streamBufferLen = 0
+            this.utteranceAudio = []
+            this.utteranceText = ''
+            this.utteranceSeq += 1
+            this.voiceConfirmed = false
+            this.streamText = ''
+            this.previewAudio = []
+            this.previewSamples = 0
+            this.previewTotalSamples = 0
+            this.nextPreviewVerifyAt = 16000
+            this.previewVerifyInFlight = false
+            this.streamReady = false
+            try {
+              await this.services.streaming.start(this.streamId)
+            } catch (error) {
+              throw new Error('STREAMING:' + errorMessage(error))
+            }
+            if (this.pendingStart !== attempt || this.epoch !== attempt.epoch || !this.on || this.mode !== 'listen') return
+            // Warm the local emotion model BEFORE announcing "listening": its first
+            // load is synchronous in the Host for ~2 s and would otherwise hold up
+            // early audio feeds while the UI already said it was listening.
+            if (this.services.emotion && typeof this.services.emotion.load === 'function') {
+              try {
+                await Promise.race([
+                  this.services.emotion.load().catch(() => null),
+                  new Promise((resolve) => setTimeout(resolve, 6000)),
+                ])
+              } catch (_) { /* emotion is optional; never block voice commands */ }
+            }
+            if (this.pendingStart !== attempt || this.epoch !== attempt.epoch || !this.on || this.mode !== 'listen') return
+            this.streamReady = true
+          }
+          this.capture = cap
+          await cap.start()
+          if (this.pendingStart !== attempt || this.epoch !== attempt.epoch || this.capture !== cap) {
+            try { cap.stop() } catch (_) {}
+            // A stale start settling late must not clobber a newer capture's
+            // streamReady flag. Only tear down state still owned by this capture.
+            if (this.capture === cap) { this.capture = null; this.streamReady = false }
+            return
+          }
+          this.pendingStart = null
+          if (this.mode === 'enroll') {
+            this.set({ phase: 'listening', message: this.enrollPromptText(this.enrollSamples.length) })
+          } else {
+            this.set({ phase: 'listening', provider: providerLabel })
+          }
+        } catch (error) {
+          if (this.pendingStart === attempt) this.pendingStart = null
+          if (this.epoch !== attempt.epoch) return
+          if (this.capture) { try { this.capture.stop() } catch (_) {} this.capture = null }
+          this.streamReady = false
+          const text = this.startErrorMessage(error)
+          this.on = false
+          this.mode = null
+          if (this.timer !== null) { window.clearInterval(this.timer); this.timer = null }
+          this.epoch += 1
+          this.busy = 0
+          this.pendingTexts = []
+          this.enrollSamples = []
+          this.enrollSubmitting = false
+          this.set({
+            enabled: false, phase: 'off', level: 0, busy: 0, error: text, message: '',
+            enrolling: false, enrollIndex: 0, enrollSubmitting: false,
+          })
+        }
+      }
+
+      handleLevel(rms) {
+        if (!this.on) return
+        const level = Math.round(Math.min(1, rms * 8) * 50) / 50
+        if (Math.abs(level - this.snapshot.level) >= 0.04 || (level === 0 && this.snapshot.level !== 0)) this.set({ level })
+      }
+
+      handleAudioChunk(samples, rate) {
+        if (!this.on || this.mode !== 'listen' || !this.streamReady) return
+        const streaming = this.services && this.services.streaming
+        if (!streaming) return
+        let pcm
+        try {
+          pcm = toTargetRate(samples, rate)
+          // Copy: the ScriptProcessor input buffer must not be retained after the callback.
+          pcm = new Float32Array(pcm)
+        } catch (error) {
+          console.error('[continuous-dictation] streaming resample failed', error)
+          return
+        }
+        if (pcm.length === 0) return
+        if (!this.voiceConfirmed) {
+          // Keep a preview copy for early speaker verification. Once the speaker is
+          // confirmed (usually after ~1 s of speech), live partial text can be shown.
+          this.previewAudio.push(pcm)
+          this.previewSamples += pcm.length
+          this.previewTotalSamples += pcm.length
+          while (this.previewSamples > PREVIEW_MAX_SAMPLES && this.previewAudio.length > 0) {
+            const excess = this.previewSamples - PREVIEW_MAX_SAMPLES
+            const first = this.previewAudio[0]
+            if (first.length <= excess) {
+              this.previewAudio.shift()
+              this.previewSamples -= first.length
+            } else {
+              this.previewAudio[0] = first.subarray(excess)
+              this.previewSamples -= excess
+            }
+          }
+        }
+        this.streamBuffer.push(pcm)
+        this.streamBufferLen += pcm.length
+        while (this.streamBufferLen >= 1600) {
+          const piece = new Float32Array(1600)
+          let fill = 0
+          while (fill < 1600) {
+            const cur = this.streamBuffer[0]
+            const take = Math.min(cur.length, 1600 - fill)
+            piece.set(cur.subarray(0, take), fill)
+            fill += take
+            if (take === cur.length) this.streamBuffer.shift()
+            else this.streamBuffer[0] = cur.subarray(take)
+          }
+          this.streamBufferLen -= 1600
+          const b64 = float32ToPcm16Base64(piece)
+          const gen = this.epoch
+          const sgen = this.streamGen
+          this.streamChain = this.streamChain.then(async () => {
+            if (gen !== this.epoch || sgen !== this.streamGen || !this.on || !this.streamReady) return
+            const res = await streaming.feed(b64, this.streamId)
+            if (gen !== this.epoch || sgen !== this.streamGen || !this.on || !this.streamReady) return
+            const text = String((res && res.text) || '').trim()
+            this.streamText = text
+            // Do not display a candidate until this utterance's speaker is verified.
+            if (this.voiceConfirmed) this.set({ interimText: text })
+            else this.maybeVerifyPreview()
+          }).catch((error) => {
+            if (gen === this.epoch && sgen === this.streamGen) {
+              console.error('[continuous-dictation] streaming feed failed', error)
+              this.set({ message: this.t('streamingFeedFailed', { message: errorMessage(error) }) })
+            }
+          })
+        }
+      }
+
+      markVoiceConfirmed() {
+        this.voiceConfirmed = true
+        this.previewAudio = []
+        this.previewSamples = 0
+        this.previewTotalSamples = 0
+        this.nextPreviewVerifyAt = 16000
+        this.set({ interimText: this.streamText || this.snapshot.interimText || '' })
+      }
+
+      /** Early voiceprint check so live text can appear while the user is still speaking. */
+      maybeVerifyPreview() {
+        if (!this.on || this.mode !== 'listen' || this.voiceConfirmed || this.previewVerifyInFlight) return
+        if (!this.streamText || this.previewTotalSamples < this.nextPreviewVerifyAt) return
+        const voiceprint = this.services && this.services.voiceprint
+        if (!voiceprint || typeof voiceprint.verify !== 'function') return
+        let wavBase64
+        try {
+          wavBase64 = bytesToBase64(encodeWave16k(concatFloat32(this.previewAudio)))
+        } catch (_) { return }
+        const gen = this.epoch
+        const sgen = this.streamGen
+        const token = {}
+        this.previewVerifyInFlight = token
+        this.nextPreviewVerifyAt = this.previewTotalSamples + 8000
+        voiceprint.verify(wavBase64, 'preview').then((voice) => {
+          if (gen !== this.epoch || sgen !== this.streamGen || !this.on) return
+          if (voice && voice.match === true && !this.voiceConfirmed) {
+            this.markVoiceConfirmed()
+          }
+        }).catch(() => {
+          /* early preview verify is best-effort; candidate verify still gates sending */
+        }).finally(() => {
+          if (this.previewVerifyInFlight === token) this.previewVerifyInFlight = false
+        })
+      }
+
+      /** Best-effort local tone label; any failure/timeout simply returns null (no prefix). */
+      async analyzeEmotion(base64) {
+        const service = this.services && this.services.emotion
+        if (!service || typeof service.analyze !== 'function') return null
+        let timer = null
+        try {
+          const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 6000) })
+          const result = await Promise.race([
+            Promise.resolve().then(() => service.analyze(base64)).catch(() => null),
+            timeout,
+          ])
+          return result && typeof result.zh === 'string' && result.zh !== '' ? result : null
+        } catch (_) {
+          return null
+        } finally {
+          if (timer !== null) clearTimeout(timer)
+        }
+      }
+
+      startErrorMessage(error) {
+        const message = errorMessage(error)
+        if (message === 'DSH_MIC_DENIED') return this.t('micDenied')
+        if (message === 'DSH_MIC_MISSING') return this.t('micMissing')
+        if (message.startsWith('DSH_MIC_FAILED:')) return this.t('micOpenFailed', { message: message.slice('DSH_MIC_FAILED:'.length) })
+        if (message === 'DSH_NO_PROVIDER') return this.t('noProvider')
+        if (message.startsWith('DSH_NOT_READY:')) {
+          const rest = message.slice('DSH_NOT_READY:'.length)
+          const cut = rest.lastIndexOf(':')
+          const name = cut >= 0 ? rest.slice(0, cut) : rest
+          const phase = cut >= 0 ? rest.slice(cut + 1) : 'unknown'
+          return this.t('notReady', { name, phase })
+        }
+        if (message.startsWith('DSH_SERVICE:')) return this.t('serviceUnavailable', { message: message.slice('DSH_SERVICE:'.length) })
+        if (message.startsWith('STREAMING:')) return this.t('streamingStartFailed', { message: message.slice('STREAMING:'.length) })
+        return message
+      }
+
+      handleSegment(samples, rate) {
+        if (!this.on) return
+        let pcm16
+        try { pcm16 = toTargetRate(samples, rate) } catch (error) {
+          console.error('[continuous-dictation] resample failed', error)
+          return
+        }
+        if (this.mode === 'enroll') {
+          let wav
+          try { wav = encodeWave16k(pcm16) } catch (error) { console.error('[continuous-dictation] wave encode failed', error); return }
+          this.handleEnrollSegment(bytesToBase64(wav))
+          return
+        }
+        if (this.mode !== 'listen') return
+        // A short silence candidate is only a checkpoint. Keep the candidate audio
+        // and the partial text across candidates until the content check says the
+        // sentence is complete, so a natural pause no longer cuts the command.
+        const nextSamples = this.utteranceAudio.reduce((sum, part) => sum + part.length, 0) + pcm16.length
+        if (nextSamples > this.utteranceBudget.maxSamples) {
+          this.discardUtterance()
+          this.set({ message: this.t('tooLong') })
+          return
+        }
+        this.utteranceAudio.push(new Float32Array(pcm16))
+        let wav
+        try { wav = encodeWave16k(concatFloat32(this.utteranceAudio)) } catch (error) {
+          console.error('[continuous-dictation] wave encode failed', error)
+          return
+        }
+        const base64 = bytesToBase64(wav)
+        // A candidate is judged by the audio in its own snapshot. More audio may
+        // arrive while voiceprint verification / final ASR is in flight; letting
+        // that later audio raise `totalSamples` would promote a short, incomplete
+        // snapshot into an automatic send and drop the newly spoken tail.
+        const snapshotSamples = this.utteranceAudio.reduce((sum, part) => sum + part.length, 0)
+        const gen = this.epoch
+        const seq = this.utteranceSeq
+        this.busy += 1
+        this.set({ busy: this.busy, message: '' })
+        this.chain = this.chain
+          .then(() => this.transcribeOne(base64, gen, seq, snapshotSamples))
+          .catch((error) => { console.error('[continuous-dictation] transcription queue failed', error) })
+      }
+
+      handleEnrollSegment(base64) {
+        if (!this.on || this.mode !== 'enroll' || this.enrollSubmitting) return
+        this.enrollSamples.push(base64)
+        const count = this.enrollSamples.length
+        this.set({ enrollIndex: count, busy: 0, message: '' })
+        if (count < ENROLL_SAMPLE_COUNT) {
+          this.set({ message: this.enrollPromptText(count) })
+          return
+        }
+        this.enrollSubmitting = true
+        this.set({ enrollSubmitting: true, phase: 'starting', message: '', busy: 0 })
+        if (this.capture) { try { this.capture.stop() } catch (_) {} this.capture = null }
+        void this.finishEnrollment(this.epoch)
+      }
+
+      async finishEnrollment(gen) {
+        try {
+          await this.services.voiceprint.enroll(this.enrollSamples.slice())
+          if (gen !== this.epoch || !this.on || this.mode !== 'enroll') return
+          this.on = false
+          this.mode = null
+          if (this.timer !== null) { window.clearInterval(this.timer); this.timer = null }
+          this.epoch += 1
+          this.enrollSubmitting = false
+          this.enrollSamples = []
+          this.set({
+            enabled: false, phase: 'off', enrolling: false, enrollIndex: 0, enrollSubmitting: false,
+            busy: 0, level: 0, voiceprint: 'ready', voiceError: '', error: null,
+            message: this.t('enrollSaved'),
+          })
+        } catch (error) {
+          if (gen !== this.epoch || !this.on || this.mode !== 'enroll') return
+          this.on = false
+          this.mode = null
+          if (this.timer !== null) { window.clearInterval(this.timer); this.timer = null }
+          this.epoch += 1
+          this.enrollSubmitting = false
+          this.enrollSamples = []
+          this.set({
+            enabled: false, phase: 'off', enrolling: false, enrollIndex: 0, enrollSubmitting: false,
+            busy: 0, level: 0, message: '', error: null,
+            voiceError: this.t('enrollFailed', { message: this.voiceMessage(error) }),
+          })
+        }
+      }
+
+      async transcribeOne(base64, gen, seq = this.utteranceSeq, audioSamples = null) {
+        let controller = null
+        try {
+          // Keep this guard inside try/finally: handleSegment increments busy before
+          // queueing us, so even a stale candidate (sent, cancelled, discarded) must
+          // decrement its busy slot when it returns early.
+          if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on || this.mode !== 'listen') return
+          let voice
+          try {
+            voice = await this.services.voiceprint.verify(base64)
+          } catch (error) {
+            if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
+            if (voiceErrorCode(error) === 'voiceprint/not-enrolled') {
+              this.set({ voiceprint: 'missing' })
+              this.turnOff(this.t('voiceNotEnrolled'))
+              return
+            }
+            this.set({ message: this.t('voiceCheckFailed', { message: this.voiceMessage(error) }) })
+            return
+          }
+          if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on || this.mode !== 'listen') return
+          if (!voice || voice.match !== true) {
+            if (voice && voice.tooShort) {
+              this.set({ message: this.t('voiceIgnoredShort') })
+            } else if (voice && typeof voice.score === 'number' && typeof voice.threshold === 'number'
+              && voice.score >= voice.threshold - 0.12) {
+              this.set({ message: this.t('voiceIgnoredLow', { score: voice.score, threshold: voice.threshold }) })
+            } else {
+              this.set({
+                message: this.t('voiceIgnoredOther', {
+                  score: voice && voice.score, threshold: voice && voice.threshold,
+                }),
+              })
+            }
+            // A genuine non-match (or a fragment that was just noise) must not stick
+            // around and contaminate the next command. A too-short candidate is kept
+            // so continuing to speak can turn it into a valid utterance.
+            if (!(voice && voice.tooShort)) this.discardUtterance()
+            return
+          }
+          this.markVoiceConfirmed()
+          // Run the local emotion model in parallel with the final speech-provider call.
+          const emotionPromise = this.analyzeEmotion(base64)
+
+          const cat = this.catalog
+          if (!cat) return
+          controller = new AbortController()
+          this.abort = controller
+          const request = { audioBase64: base64 }
+          if (cat.selection.providerId) request.providerId = cat.selection.providerId
+          if (cat.selection.language) request.language = cat.selection.language
+          const result = await this.services.transcribe(request, controller.signal)
+          if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
+          if (!result || result.ok !== true) {
+            this.set({ message: this.t('failed', { message: remoteErrorText(result && result.error) }) })
+            this.discardUtterance()
+            return
+          }
+          const text = String((result.value && result.value.text) || '').trim()
+          if (text === '') { this.set({ message: this.t('empty') }); this.discardUtterance(); return }
+          // `base64` now contains the WHOLE accumulated utterance, so the speech
+          // provider returns the whole transcript (not a delta). Using text directly
+          // avoids appending the first half twice. On another incomplete candidate we
+          // simply transcribe the accumulated audio again and judge the full text.
+          const combined = text
+          const totalSamples = Number.isFinite(audioSamples)
+            ? audioSamples
+            : this.utteranceAudio.reduce((sum, part) => sum + part.length, 0)
+          // Very long monologues fall back to a send rather than waiting forever for
+          // a final punctuation mark; normal turns are decided by content completeness.
+          const complete = isLikelyComplete(combined) || combined.length >= 80 || totalSamples >= 28 * TARGET_RATE
+          if (!complete) {
+            this.utteranceText = carryIncompleteText(combined)
+            this.set({ heldText: combined, interimText: this.snapshot.interimText || combined })
+            return
+          }
+          const emotion = await emotionPromise
+          if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
+          const tone = resolveEmotion(emotion, combined)
+          if (tone && this.services.emotion && typeof this.services.emotion.remember === 'function'
+            && typeof this.env.sessionId === 'string' && this.env.sessionId !== '') {
+            try {
+              const remembering = this.services.emotion.remember(this.env.sessionId, {
+                label: tone.label,
+                zh: tone.zh,
+                source: tone.source || (emotion ? 'audio' : 'text'),
+                text: combined,
+              })
+              // If the local Host is slow, still send the original text without metadata.
+              await Promise.race([
+                Promise.resolve(remembering).catch(() => null),
+                new Promise((resolve) => setTimeout(resolve, 1000)),
+              ])
+            } catch (_) { /* tone hint is optional; never alter or block the message */ }
+            if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
+          }
+          // The command is fully formed. End its audio/streaming state BEFORE
+          // handing it to the composer: insertion may defer while the draft is
+          // busy, but later speech belongs to the next utterance and must not
+          // replenish this already-completed buffer or get cleared with it.
+          this.clearUtterance(true)
+          this.insertResult(combined)
+        } catch (error) {
+          if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
+          this.set({ message: this.t('failed', { message: errorMessage(error) }) })
+          this.discardUtterance()
+        } finally {
+          if (gen === this.epoch) {
+            if (this.abort === controller) this.abort = null
+            this.busy = Math.max(0, this.busy - 1)
+            this.set({ busy: this.busy })
+          }
+        }
+      }
+
+      insertResult(text) {
+        this.pendingTexts.push(text)
+        this.flushPending()
+        if (this.pendingTexts.length > 0) this.set({ message: this.t('writing') })
+      }
+
+      tryInsert(text) {
+        const cur = this.env.current
+        if (cur.input.phase !== 'plain') return false
+        const draft = cur.input.draft || ''
+        let captured
+        try { captured = cur.inputActions.captureInsertion() } catch (_) { return false }
+        if (!captured || captured.start !== captured.end) return false
+        // Use the host's own revision-guarded selection span. `InputState.draft` is the
+        // clipboard projection; its length is NOT the detect-coordinate length once reference
+        // chips or quotes are present. Only a collapsed selection is accepted here.
+        const prefix = draft.length > 0 && !draft.endsWith('\n') ? '\n' : ''
+        let ok = false
+        try { ok = cur.inputActions.insertText(prefix + text, captured) } catch (_) { ok = false }
+        if (ok) {
+          let sendError = null
+          try {
+            if (typeof cur.inputActions.submit !== 'function') throw new Error('submit 不可用')
+            cur.inputActions.submit()
+          } catch (error) {
+            sendError = error
+          }
+          if (sendError) {
+            this.set({ lastText: text, message: this.t('sendFailed', { message: errorMessage(sendError) }), error: null })
+          } else {
+            this.set({ lastText: text, message: this.t('inserted', { n: text.length }), error: null })
+          }
+        }
+        return ok
+      }
+
+      flushPending() {
+        if (this.pendingTexts.length === 0) return
+        if (this.env.current.input.phase !== 'plain') return
+        const text = this.pendingTexts[0]
+        if (this.tryInsert(text)) this.pendingTexts.shift()
+      }
+
+      dispose() {
+        this.on = false
+        this.mode = null
+        this.enrollSamples = []
+        this.enrollSubmitting = false
+        if (this.timer !== null) { window.clearInterval(this.timer); this.timer = null }
+        this.cancelWork()
+        this.listeners.clear()
+      }
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Component
+     * ------------------------------------------------------------------ */
+
+    function DictationIcon(props) {
+      if (props.on) {
+        return h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', 'aria-hidden': 'true', style: { display: 'block' } },
+          h('rect', { x: 6, y: 6, width: 12, height: 12, rx: 2, fill: 'currentColor' }))
+      }
+      return h('svg', {
+        width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 2, strokeLinecap: 'round', 'aria-hidden': 'true', style: { display: 'block' },
+      },
+        h('path', { d: 'M4 10v4' }), h('path', { d: 'M8 7v10' }), h('path', { d: 'M12 4v16' }),
+        h('path', { d: 'M16 7v10' }), h('path', { d: 'M20 10v4' }))
+    }
+
+    function DictationControl(props) {
+      const { sessionId, inputActions, useInput, useSessionStatus, t, dictationUi } = props
+      const input = useInput(snapshot => snapshot)
+      const running = useSessionStatus(snapshot => snapshot.get(sessionId)?.running === true)
+      const audio = React.useSyncExternalStore(dictationUi.audio.subscribe, dictationUi.audio.getSnapshot)
+
+      const envRef = React.useRef(null)
+      if (envRef.current === null) envRef.current = { sessionId, input, inputActions, running, audio }
+      envRef.current.sessionId = sessionId
+      envRef.current.input = input
+      envRef.current.inputActions = inputActions
+      envRef.current.running = running
+      envRef.current.audio = audio
+
+      const ctrlRef = React.useRef(null)
+      if (ctrlRef.current === null) {
+        ctrlRef.current = new DictationController(envRef, dictationUi.services)
+        ctrlRef.current.t = t
+      }
+      const ctrl = ctrlRef.current
+      ctrl.t = t
+      const state = React.useSyncExternalStore(ctrl.subscribe, ctrl.getSnapshot, ctrl.getSnapshot)
+
+      React.useEffect(() => { ctrl.poke() })
+      React.useEffect(() => { ctrl.init() }, [ctrl])
+      React.useEffect(() => {
+        // "一直挂着，只有我点停止才停": do NOT turn listening off on blur/page hide.
+        return () => { ctrl.dispose() }
+      }, [ctrl])
+
+      const on = state.enabled
+      let note = ''
+      let noteIsError = false
+      if (state.error) { note = state.error; noteIsError = true }
+      else if (state.voiceError) { note = state.voiceError; noteIsError = true }
+      else if (state.enrolling) {
+        if (state.enrollSubmitting) note = t('enrollSubmitting')
+        else if (state.phase === 'reply') note = t('waitReply')
+        else if (state.phase === 'audio') note = t('waitAudio')
+        else {
+          const idx = Math.max(0, Math.min(ENROLL_SAMPLE_COUNT - 1, state.enrollIndex))
+          note = t('enrollPrompt', { n: idx + 1, prompt: t('prompt' + (idx + 1)) })
+        }
+      }
+      else if (state.message) note = state.message
+      else if (on) {
+        if (state.phase === 'starting') note = t('starting')
+        else if (state.phase === 'reply') note = t('waitReply')
+        else if (state.phase === 'audio') note = t('waitAudio')
+        else if (state.busy > 0) note = t('recognizing')
+        else if (state.phase === 'listening' && (state.interimText || state.heldText)) {
+          const shown = String(state.interimText || state.heldText || '')
+          note = t('hearing', { text: shown.length > 36 ? '…' + shown.slice(-36) : shown })
+        }
+        else if (state.phase === 'listening') note = t('listeningHint')
+      }
+      else if (state.voiceprint === 'missing') note = t('voiceMissing')
+      else if (state.voiceprint === 'loading') note = t('voiceCheck')
+
+      let trigger = t('trigger')
+      let aria = t('startAria')
+      if (state.enrolling) {
+        trigger = state.enrollSubmitting ? t('enrollSubmitting') : t('cancelEnroll')
+        aria = trigger
+      } else if (on) {
+        aria = t('stopAria')
+        trigger = t('stopAria')
+      } else if (state.voiceprint === 'missing') {
+        trigger = t('enrollButton')
+        aria = t('enrollAria')
+      } else if (state.voiceprint === 'error') {
+        trigger = t('voiceRetry')
+        aria = t('voiceRetry')
+      } else if (state.voiceprint === 'loading') {
+        trigger = t('voiceCheck')
+        aria = t('voiceCheck')
+      }
+      const disabled = state.enrollSubmitting || state.voiceprint === 'loading'
+      const provider = state.provider ? ' · ' + state.provider : ''
+      const canReEnroll = state.voiceprint === 'ready' && !on && !state.enrolling
+
+      return h('span', {
+        className: 'dcd-root',
+        'data-phase': state.phase,
+        'data-enabled': on ? 'true' : 'false',
+        'data-voiceprint': state.voiceprint,
+        'data-enrolling': state.enrolling ? 'true' : 'false',
+      },
+        h('button', {
+          type: 'button',
+          className: 'dcd-btn',
+          'data-on': on ? 'true' : 'false',
+          'aria-label': aria,
+          title: aria + provider,
+          disabled,
+          onClick: () => { void ctrl.primary() },
+        },
+          h(DictationIcon, { on }),
+          h('span', null, trigger),
+          on ? h('span', { className: 'dcd-dot', 'aria-hidden': 'true' }) : null),
+        canReEnroll
+          ? h('button', {
+              type: 'button',
+              className: 'dcd-link',
+              'aria-label': t('reEnrollAria'),
+              title: t('reEnrollAria'),
+              onClick: () => ctrl.startEnrollment(),
+            }, t('reEnroll'))
+          : null,
+        on && state.phase === 'listening'
+          ? h('span', { className: 'dcd-meter', 'aria-hidden': 'true' },
+              h('span', { style: { width: Math.max(4, Math.round(state.level * 100)) + '%' } }))
+          : null,
+        note !== ''
+          ? h('span', {
+              className: 'dcd-note',
+              'data-error': noteIsError ? 'true' : 'false',
+              role: noteIsError ? 'alert' : 'status',
+              title: note,
+            }, note)
+          : null)
+    }
+
+    class DictationBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+
+      static getDerivedStateFromError(error) {
+        return { error: errorMessage(error) }
+      }
+
+      componentDidCatch(error, info) {
+        console.error('[continuous-dictation] UI failed', error, info)
+      }
+
+      render() {
+        if (this.state.error !== null) {
+          return h('span', { className: 'dcd-note', 'data-error': 'true', role: 'alert' },
+            '语音命令不可用：' + this.state.error)
+        }
+        return this.props.children
+      }
+    }
+
+    function ContinuousDictation(props) {
+      return h(DictationBoundary, null, h(DictationControl, props))
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Styles (only theme tokens; no hard-coded app colours)
+     * ------------------------------------------------------------------ */
+
+    const CSS_TEXT = `
+.dcd-root { display:inline-flex; align-items:center; gap:6px; min-width:0; font-size:12px; }
+.dcd-btn { display:inline-flex; align-items:center; gap:4px; height:24px; padding:0 7px; border:none; border-radius:6px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; cursor:pointer; white-space:nowrap; }
+.dcd-btn:hover { color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-2); }
+.dcd-btn:disabled { opacity:.55; cursor:default; }
+.dcd-btn[data-on="true"] { color:var(--dsw-alias-brand-primary); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent); }
+.dcd-btn:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; }
+.dcd-link { padding:0 2px; border:none; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; text-decoration:underline; cursor:pointer; white-space:nowrap; }
+.dcd-link:hover { color:var(--dsw-alias-label-primary); }
+.dcd-link:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; border-radius:2px; }
+.dcd-dot { width:6px; height:6px; border-radius:50%; background:currentColor; flex:none; }
+.dcd-root[data-phase="listening"] .dcd-dot { animation:dcd-pulse 1.2s ease-in-out infinite; }
+.dcd-meter { display:inline-block; width:22px; height:4px; border-radius:2px; background:var(--dsw-alias-bg-layer-2); overflow:hidden; flex:none; }
+.dcd-meter > span { display:block; height:100%; background:var(--dsw-alias-brand-primary); transition:width 80ms linear; }
+.dcd-note { color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.2; max-width:300px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dcd-root[data-enrolling="true"] { flex-wrap:wrap; }
+.dcd-root[data-enrolling="true"] .dcd-note { white-space:normal; overflow:visible; text-overflow:clip; max-width:560px; }
+.dcd-note[data-error="true"] { color:var(--dsw-alias-state-error-primary); max-width:520px; white-space:normal; overflow:visible; text-overflow:clip; }
+@keyframes dcd-pulse { 0%,100% { opacity:.35 } 50% { opacity:1 } }
+@media (prefers-reduced-motion: reduce) { .dcd-root[data-phase="listening"] .dcd-dot { animation:none; } }
+`
+
+    function installStyles() {
+      const style = document.createElement('style')
+      style.setAttribute('data-dsh-continuous-dictation', '')
+      style.textContent = CSS_TEXT
+      document.head.appendChild(style)
+      return () => { style.remove() }
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Plugin export
+     * ------------------------------------------------------------------ */
+
+    const inject = ['slots', 'locale', 'remote', 'uiSession', 'uiSession.sessionStatus', 'connection']
+
+    function apply(ctx) {
+      const audio = createAudioActivity()
+      const voiceRpc = createVoiceRpc(ctx.connection)
+      const voiceprint = {
+        status: () => voiceRpc('voiceprint/status'),
+        enroll: samples => voiceRpc('voiceprint/enroll', { samples }),
+        verify: (audioBase64, source = 'candidate') => voiceRpc('voiceprint/verify', { audioBase64, source }),
+        reset: () => voiceRpc('voiceprint/reset'),
+      }
+      const streaming = {
+        start: streamId => voiceRpc('stream/start', { streamId }),
+        feed: (pcm16Base64, streamId) => voiceRpc('stream/feed', { pcm16Base64, streamId }),
+        reset: streamId => voiceRpc('stream/reset', { streamId }),
+      }
+      const emotion = {
+        load: () => voiceRpc('emotion/load'),
+        analyze: audioBase64 => voiceRpc('emotion/analyze', { audioBase64 }),
+        remember: (sessionId, tone) => voiceRpc('emotion/remember', { sessionId, ...tone }),
+      }
+      ctx.effect(() => () => audio.dispose())
+      ctx.effect(() => installStyles())
+      ctx.inject(['remote.speech', 'slots', 'locale'], (scope) => {
+        scope.effect(() => scope.locale.register(NS, { zh: ZH, en: EN }))
+        const services = {
+          catalog: () => scope.remote.speech.catalog(),
+          transcribe: (request, signal) => scope.remote.speech.transcribe(request, signal),
+          voiceprint,
+          streaming,
+          emotion,
+        }
+        scope.slots.inject('conversation.input.right', () => scope.slots.register({
+          name: 'conversation.input.right',
+          id: 'continuous-dictation',
+          order: 30,
+          locale: NS,
+          inject: () => ({ dictationUi: { audio, services } }),
+        }, ContinuousDictation))
+      })
+
+    }
+
+    return {
+      inject,
+      apply,
+      __test: {
+        encodeWave16k, bytesToBase64, toTargetRate, concatFloat32, float32ToPcm16Base64,
+        isLikelyComplete, carryIncompleteText, inferTextAnger, resolveEmotion, utteranceBudgetFromCatalog,
+        SpeechSegmenter, createAudioActivity, DictationController,
+      },
+    }
+  },
+})

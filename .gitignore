@@ -1,0 +1,18 @@
+# dependencies and local environment
+node_modules/
+.env
+.env.*
+*.log
+*.jsonl
+voiceprint.json
+coverage/
+__pycache__/
+.DS_Store
+Thumbs.db
+
+# model weights are downloaded locally, never committed
+/models/
+*.part
+# internal working records never belong in the public repository
+/verification/
+/MANIFEST.sha256

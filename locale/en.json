@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Voice commands (my voiceprint only · auto-send)",
+    "description": "Enroll three sentences locally, then use a local voiceprint gate: listening stays on until you stop it, with live streaming transcription and auto-send for a complete sentence. Segments that do not pass voiceprint are not sent to cloud ASR or added to the draft. This is a convenience gate, not authentication — see README and SECURITY. Playback pauses capture to avoid echo.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}

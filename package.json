@@ -1,0 +1,70 @@
+{
+  "name": "dsh-continuous-dictation",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH continuous voice commands: local voiceprint gate, always-on streaming preview, complete-sentence auto-send, and read-aloud echo pause.",
+  "scripts": {
+    "test": "node --test tests/vad.test.mjs tests/voiceprint.test.mjs tests/streaming.test.mjs tests/emotion.test.mjs tests/voice-tone.test.mjs",
+    "check": "node --check client.js && node --check index.js && node --check voiceprint.js && node --check streaming.js && node --check emotion.js && node --check voice-tone.js && node --check scripts/download-models.mjs && node --check scripts/check-public.mjs",
+    "models": "node scripts/download-models.mjs",
+    "models:check": "node scripts/download-models.mjs --check",
+    "check:public": "node scripts/check-public.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "voiceprint.js",
+    "streaming.js",
+    "emotion.js",
+    "voice-tone.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "licenses",
+    "icon.svg",
+    "README.md",
+    "SECURITY.md",
+    "PRIVACY.md",
+    "THIRD_PARTY_NOTICES.md",
+    "CHANGELOG.md",
+    "scripts"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session-status",
+        "@deepseek-ai/dsh-experimental-client-ui-voice-input"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "keywords": ["dsh", "dsh-plugin", "voice", "dictation", "speech-to-text", "voiceprint", "sherpa-onnx"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dalishuishou1528/dsh-continuous-dictation.git"
+  },
+  "homepage": "https://github.com/dalishuishou1528/dsh-continuous-dictation",
+  "bugs": {
+    "url": "https://github.com/dalishuishou1528/dsh-continuous-dictation/issues"
+  },
+  "license": "MIT"
+}
