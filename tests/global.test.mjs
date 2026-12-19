@@ -203,6 +203,152 @@ test('natural object-first switch command with a misheard session title uses pin
   assert.deepEqual(last, ['prompt', 's8', [{ type: 'text', text: task }], 'queue'])
 })
 
+test('voice can address an existing session directly without a separate switch command', () => {
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('给财务复核发：把上个月银行流水再核一下。'),
+    { kind: 'send-to-session', query: '财务复核', prompt: '把上个月银行流水再核一下。' },
+  )
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('在财务复核里问：这个版本什么时候上线？'),
+    { kind: 'send-to-session', query: '财务复核', prompt: '这个版本什么时候上线？', explicitSession: true },
+  )
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('帮我跟产品发布准备那个会话说：请把发布单发我'),
+    { kind: 'send-to-session', query: '产品发布准备', prompt: '请把发布单发我', explicitSession: true },
+  )
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('对上次说的财务复核发，把结果交出来'),
+    { kind: 'send-to-session', query: '财务复核', prompt: '把结果交出来' },
+  )
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('给财务复核发消息说：你好'),
+    { kind: 'send-to-session', query: '财务复核', prompt: '你好' },
+  )
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('找一下财务复核问：你好'),
+    { kind: 'send-to-session', query: '财务复核', prompt: '你好' },
+  )
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('给到北京出差发：请把行程发我。'),
+    { kind: 'send-to-session', query: '到北京出差', prompt: '请把行程发我。' },
+  )
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('给一下科技发：你好'),
+    { kind: 'send-to-session', query: '一下科技', prompt: '你好' },
+  )
+  for (const phrase of [
+    '给我说说今天的事', '跟我说：今天的事', '他告诉：不行', '我们在群里说：明天见', '给我发：一条消息', '对财务复核说：',
+    '给我自己发：你好', '对我们自己发：你好', '给我们俩发：你好', '给本人发：你好', '给各位发：你好',
+    '给所有人发：你好', '给每个人发：你好', '跟所有人说：明天开会', '向我团队发：问候',
+  ]) {
+    assert.deepEqual(interpretGlobalVoiceCommand(phrase), { kind: 'prompt', text: phrase })
+  }
+})
+
+test('send-to-session opens and prompts only the resolved existing target', async () => {
+  const h = makeRouterHarness()
+  const sent = await h.router.handle('给财务复核发：把上个月银行流水再核一下。')
+  assert.equal(sent.ok, true)
+  assert.equal(sent.action, 'send-to-session')
+  assert.equal(sent.sessionId, 's1')
+  assert.deepEqual(h.calls.shift(), ['open', 's1'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's1', [{ type: 'text', text: '把上个月银行流水再核一下。' }], 'queue'])
+  assert.match(h.statuses.at(-1)[0], /globalSent:.*财务复核/)
+
+  const asked = await h.router.handle('在产品发布准备里问：这个版本什么时候上线？')
+  assert.equal(asked.ok, true)
+  assert.equal(asked.sessionId, 's2')
+  assert.deepEqual(h.calls.shift(), ['open', 's2'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's2', [{ type: 'text', text: '这个版本什么时候上线？' }], 'queue'])
+
+  const callCount = h.calls.length
+  const miss = await h.router.handle('给不存在的客户会议这个会话发：帮我处理一下')
+  assert.equal(miss.ok, false)
+  assert.equal(miss.action, 'send-to-session')
+  assert.equal(miss.reason, 'not-found')
+  assert.equal(h.calls.length, callCount, 'unknown target must not open or prompt anything')
+  assert.equal(h.statuses.at(-1)[1], 'error')
+
+  h.rows.s8 = { id: 's8', displayTitle: '季度项目里程碑报告', updatedAt: 60, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('s8')
+  const fuzzy = await h.router.handle('给季度项目里成碑报发：第四条请写得更清楚')
+  assert.equal(fuzzy.ok, true)
+  assert.equal(fuzzy.action, 'send-to-session')
+  assert.equal(fuzzy.sessionId, 's8')
+  assert.deepEqual(h.calls.shift(), ['open', 's8'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's8', [{ type: 'text', text: '第四条请写得更清楚' }], 'queue'])
+})
+
+test('send-to-session uses exact-title priority and refuses ambiguous visible matches', async () => {
+  const h = makeRouterHarness()
+  h.rows.long = { id: 'long', displayTitle: '财务复核报告', updatedAt: 500, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('long')
+  h.options.uiWorkspace.openSession('s2')
+  h.calls.length = 0
+  const exact = await h.router.handle('给财务复核发：把上个月流水再核一下。')
+  assert.equal(exact.ok, true)
+  assert.equal(exact.sessionId, 's1', 'the exact title must beat the newer, longer title that contains it')
+  assert.deepEqual(h.calls.shift(), ['open', 's1'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's1', [{ type: 'text', text: '把上个月流水再核一下。' }], 'queue'])
+
+  h.rows.dup = { id: 'dup', displayTitle: '财务复核', updatedAt: 600, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('dup')
+  const callCount = h.calls.length
+  const statusCount = h.statuses.length
+  const duplicate = await h.router.handle('在财务复核会话里问：哪一份是最终稿？')
+  assert.equal(duplicate.ok, false)
+  assert.equal(duplicate.action, 'send-to-session')
+  assert.equal(duplicate.reason, 'ambiguous')
+  assert.equal(h.calls.length, callCount, 'duplicate exact titles must not open or prompt anything')
+  assert.equal(h.statuses.length, statusCount + 1)
+  assert.equal(h.statuses.at(-1)[1], 'error')
+  assert.match(h.statuses.at(-1)[0], /globalSessionAmbiguous:.*财务复核/)
+
+  const h2 = makeRouterHarness()
+  h2.rows.s1.displayTitle = '预算复核'
+  h2.rows.a = { id: 'a', displayTitle: '财务复核报告', updatedAt: 500, retainedBy: { mainView: 0 } }
+  h2.rows.b = { id: 'b', displayTitle: '财务复核摘要', updatedAt: 400, retainedBy: { mainView: 0 } }
+  h2.snapshot.ids.push('a', 'b')
+  h2.options.uiWorkspace.openSession('s2')
+  h2.calls.length = 0
+  const multiple = await h2.router.handle('给财务复核发：把上个月流水再核一下。')
+  assert.equal(multiple.ok, false)
+  assert.equal(multiple.reason, 'ambiguous')
+  assert.equal(h2.calls.length, 0, 'multiple substring matches must not open or prompt anything')
+})
+
+test('unmarked natural sentences that happen to look like targeted sends fall back to the current assistant', async () => {
+  const h = makeRouterHarness()
+  const text = '给妈妈发消息，说我晚点回家'
+  const result = await h.router.handle(text)
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'prompt')
+  assert.equal(result.sessionId, 's1')
+  assert.deepEqual(h.calls.shift(), ['open', 's1'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's1', [{ type: 'text', text }], 'queue'])
+})
+
+test('only the 找 lead removes 到/一下; real titles beginning with those words still match exactly', async () => {
+  const h = makeRouterHarness()
+  h.rows.dao = { id: 'dao', displayTitle: '到北京出差', updatedAt: 100, retainedBy: { mainView: 0 } }
+  h.rows.bj = { id: 'bj', displayTitle: '北京出差', updatedAt: 90, retainedBy: { mainView: 0 } }
+  h.rows.yixia = { id: 'yixia', displayTitle: '一下科技', updatedAt: 80, retainedBy: { mainView: 0 } }
+  h.rows.keji = { id: 'keji', displayTitle: '科技', updatedAt: 70, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('dao', 'bj', 'yixia', 'keji')
+  h.options.uiWorkspace.openSession('s2')
+  h.calls.length = 0
+  const trip = await h.router.handle('给到北京出差发：请把行程发我。')
+  assert.equal(trip.ok, true)
+  assert.equal(trip.sessionId, 'dao', '给到的“到” belongs to the title')
+  assert.deepEqual(h.calls.shift(), ['open', 'dao'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 'dao', [{ type: 'text', text: '请把行程发我。' }], 'queue'])
+  const tech = await h.router.handle('给一下科技发：你好')
+  assert.equal(tech.ok, true)
+  assert.equal(tech.sessionId, 'yixia', '给一下的“一下” belongs to the title')
+  assert.deepEqual(h.calls.shift(), ['open', 'yixia'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 'yixia', [{ type: 'text', text: '你好' }], 'queue'])
+})
+
 test('soft “open/return to … conversation” phrasing falls back to an ordinary prompt when no title matches', async () => {
   const { router, calls } = makeRouterHarness()
   const text = '打开并总结今天的会话'

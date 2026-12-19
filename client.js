@@ -80,6 +80,32 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Interpret direct speech addressed to an existing session, without first
+     * asking for a separate "switch to …" command. A leading preposition and a
+     * spoken verb plus a punctuation separator (or spaces) delimit the target
+     * and the text so ordinary sentences are not stolen.
+     */
+    function parseSendToSessionCommand(value) {
+      const text = String(value == null ? '' : value).trim()
+      const lead = text.match(/^(给|对|跟|向|找|和|在|去)\s*(.+)$/u)
+      if (!lead) return null
+      let rest = lead[2]
+      if (lead[1] === '找') rest = rest.replace(/^(?:一下儿?|到)\s*/u, '')
+      const speechVerb = '(?:发送(?:一?条|一?个)?(?:消息|信息|话)?(?:说|问)?|发(?:一?条|一?个)?(?:消息|信息|话)?(?:说|问)?|说(?:一?下|一?声|一?句)?(?:话)?|问(?:问|一?下|一?声)?|告诉(?:一?下)?)'
+      const match = rest.match(new RegExp('^(.+?)\\s*(?:(?:(?:这个|那个|我的|我们的|咱们的?)\\s*(?:的)?\\s*)?((?:会话|对话|聊天)(?:\\s*(?:窗口|页面))?))?\\s*(?:(里面|里|中|那里|那儿))?\\s*' + speechVerb + '\\s*[：:，,]\\s*(.+)$', 'u'))
+      if (!match) return null
+      let query = match[1].trim().replace(/^[«「“"'‘]+|[»」”"'’]+$/gu, '').trim()
+      query = query.replace(/^我?(?:之前|刚才|刚刚|上次|上一次|前次|先前)(?:提到|说|用|提|讲)?(?:过|到)?(?:的)?(?:那个|这个)?\s*/u, '').trim()
+      query = query.replace(/(?:这个|那个)$/u, '').trim()
+      const pronounTarget = /^(?:(?:我|你|您|他|她|它|咱|咱们|我们|你们|他们|她们|它们)(?:们|俩|两个|自己|本人)?(?:的)?(?:团队|公司|单位|部门|朋友|家人|同事|老板|客户|群)?|自己|本人|各位|所有人|每个人|别人|对方|大家)$/u
+      if (query === '' || pronounTarget.test(query.replace(/\s+/g, ''))) return null
+      const prompt = match[4].trim()
+      if (prompt === '') return null
+      const explicitSession = Boolean(match[2] || match[3])
+      return { query, prompt, explicitSession }
+    }
+
+    /**
      * Deterministic local commands for the global voice control surface. Anything
      * that is not recognized as a UI action is sent as a normal prompt.
      */
@@ -124,6 +150,18 @@ window.__ModuleLoader__.load({
         return prompt !== '' ? { kind: 'new-session', prompt: text.slice(text.indexOf(prompt)).trim() } : { kind: 'new-session' }
       }
       if (/^(?:新会话|新对话|新聊天)$/u.test(core)) return { kind: 'new-session' }
+      const directSend = parseSendToSessionCommand(core) || parseSendToSessionCommand(plain)
+      if (directSend) {
+        const originalPrompt = text.lastIndexOf(directSend.prompt) >= 0
+          ? text.slice(text.lastIndexOf(directSend.prompt)).trim()
+          : directSend.prompt
+        return {
+          kind: 'send-to-session',
+          query: directSend.query,
+          prompt: originalPrompt,
+          ...(directSend.explicitSession ? { explicitSession: true } : {}),
+        }
+      }
       const normalized = normalizeGlobalSwitchClause(core)
       const hasSessionContext = normalized !== core
       const relative = normalized.match(/^(?:请|帮我)?\s*(?:切换到|切到|换到|转到|回到|返回|去|打开|进入)?\s*(上一个|下一个)(?:会话|对话|聊天)?$/u)
@@ -212,7 +250,7 @@ window.__ModuleLoader__.load({
         }
         return { ok: true, action: prompt ? 'new-session-prompt' : 'new-session', sessionId: id }
       }
-      const switchSession = async (cmd) => {
+      const switchSession = async (cmd, options = {}) => {
         const state = listState()
         let archived = new Set()
         try {
@@ -236,8 +274,16 @@ window.__ModuleLoader__.load({
         } else if (!cmd.query) {
           target = recent.find(row => row.id !== current) || recent[0]
         } else {
-          const query = String(cmd.query).toLowerCase().replace(/\s+/g, '')
-          const matches = recent.filter(row => String(row.displayTitle || row.title || row.id).toLowerCase().replace(/\s+/g, '').includes(query))
+          const normalizeTitle = value => String(value == null ? '' : value).normalize('NFKC').toLowerCase().replace(/\s+/g, '')
+          const query = normalizeTitle(cmd.query)
+          const titles = recent.map(row => normalizeTitle(row.displayTitle || row.title || row.id))
+          const exactMatches = recent.filter((_, index) => titles[index] === query)
+          let matches = recent.filter((_, index) => titles[index].includes(query))
+          if (options.strict === true) {
+            if (exactMatches.length > 1) return { ok: false, action: 'switch-session', reason: 'ambiguous' }
+            if (exactMatches.length === 1) matches = exactMatches
+            else if (matches.length > 1) return { ok: false, action: 'switch-session', reason: 'ambiguous' }
+          }
           if (matches.length === 0) {
             // Exact/substring failed. The user may have spoken a title with
             // homophones or one missing syllable; ask the local Host for a
@@ -311,6 +357,34 @@ window.__ModuleLoader__.load({
               notify('globalNoSessions', null, 'error')
             }
             return switched
+          }
+          if (cmd.kind === 'send-to-session') {
+            // Resolve the named existing session with the same exact + fuzzy
+            // title logic as a switch, but require a unique literal target.
+            const switched = await switchSession(cmd, { strict: true })
+            if (!switched.ok) {
+              const failed = { ...switched, action: 'send-to-session' }
+              if (switched.reason === 'ambiguous') {
+                notify('globalSessionAmbiguous', { query: cmd.query }, 'error')
+                return failed
+              }
+              if (switched.reason === 'not-found') {
+                // Without an explicit "会话/对话/聊天/里面" cue this may be an
+                // ordinary sentence such as "给妈妈发消息，说我晚点回家".
+                // In that case let the current assistant handle the whole task
+                // rather than swallowing it as a failed switch.
+                if (cmd.explicitSession !== true) return await sendCurrent(String(raw).trim())
+                notify('globalSessionNotFound', { query: cmd.query }, 'error')
+                return failed
+              }
+              if (switched.reason === 'no-session') notify('globalNoSessions', null, 'error')
+              return failed
+            }
+            const targetId = switched.sessionId
+            notify('globalSending')
+            ensureAccepted(await promptInto(targetId, cmd.prompt))
+            notify('globalSent', { title: titleOf(targetId) })
+            return { ok: true, action: 'send-to-session', sessionId: targetId }
           }
           if (cmd.kind === 'new-session') return await sendNew(cmd.prompt || '')
           if (cmd.kind === 'prompt') return await sendCurrent(cmd.text)
@@ -396,6 +470,7 @@ window.__ModuleLoader__.load({
       globalOpened: '已打开{label}',
       globalSwitched: '已切换到「{title}」',
       globalSessionNotFound: '没找到匹配「{query}」的会话，仍在当前页面',
+      globalSessionAmbiguous: '有多个会话匹配「{query}」，没有发送；请把目标名说得更具体',
       globalNoSessions: '没有可切换的会话',
       globalFailed: '语音操作失败：{message}',
       globalWorking: '正在处理：{text}',
@@ -468,6 +543,7 @@ window.__ModuleLoader__.load({
       globalOpened: 'Opened {label}',
       globalSwitched: 'Switched to “{title}”',
       globalSessionNotFound: 'No session matched “{query}”; staying on the current page',
+      globalSessionAmbiguous: 'Several sessions matched “{query}”; nothing was sent. Please be more specific',
       globalNoSessions: 'There are no sessions to switch to',
       globalFailed: 'Voice action failed: {message}',
       globalWorking: 'Working on: {text}',

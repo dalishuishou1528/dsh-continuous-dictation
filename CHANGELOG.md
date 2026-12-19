@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 (2026-12-19)
+
+- **Address an existing session without saying "switch to …"**: voice phrases such as `给财务复核发：把上个月流水再核一下`, `在财务复核里问：这个版本什么时候上线？`, `对我上次说的财务复核发，…` and `帮我跟产品发布准备那个会话说：…` resolve an existing visible session, open it, and queue the text after the separator into that session. Exact normalized title has priority; a unique exact wins over a newer longer title that contains it. Duplicate exact or multiple non-exact contains return `ambiguous` before any open/prompt. With an explicit session cue (会话/对话/聊天/里面/那里…) a miss reports an error; without such a cue a non-match falls back to the whole original sentence for the current assistant (so "给妈妈发消息，说我晚点回家" is not swallowed). The chosen target still goes through the tone-bearing pinyin fuzzy matcher when no literal match exists.
+- **Safety grammar**: requires a leading preposition (给/对/跟/向/找/和/在/去), a spoken verb (说/问/发/告诉…; includes "发消息说"), and a punctuation separator. Pronoun/generic targets (`我自己`, `我们自己`, `我们俩`, `本人`, `各位`, `所有人`, `每个人`, `我团队`…) are rejected; ordinary "给我说说今天的事", "他告诉：…", "我们在群里说：…" and "找一下财务复核问：…" gets the correct target. The `到/一下` cleanup applies only when the original preposition was `找`; titles such as `到北京出差` / `一下科技` are not stripped. No changes to the dialect engine from 0.6.0. New tests total **90** (5 new).
+
 ## 0.6.0 (2026-12-19)
 
 - **Optional local dialect ASR (off by default)**: add `dialect-asr.js`, a Host RPC (`dialect/status`, `dialect/transcribe`) and an opt-in final-transcription route to Fun-ASR-Nano-2512 via the FunASR llama.cpp GGUF runtime (`llama-funasr-cli.exe`, encoder f16 + Qwen3-0.6B q5_K_M). The official model supports Chinese/English/Japanese and lists seven dialects including Jin, but this repo's test is synthetic Mandarin/dialect clips only; **real 后套话 is not verified**.
