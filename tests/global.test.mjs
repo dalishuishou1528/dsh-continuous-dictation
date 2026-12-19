@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { matchSessionTitle } from '../asr-glossary.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const source = readFileSync(join(here, '..', 'client.js'), 'utf8')
@@ -39,6 +40,32 @@ test('global voice commands parse into explicit UI intents, otherwise remain ord
   assert.deepEqual(interpretGlobalVoiceCommand('open plugin market'), { kind: 'panel', panel: 'plugins' })
   assert.deepEqual(interpretGlobalVoiceCommand('open scheduled tasks'), { kind: 'panel', panel: 'schedules' })
   assert.deepEqual(interpretGlobalVoiceCommand('switch to next session'), { kind: 'switch-session', relative: true, direction: 1 })
+  // Preamble sentence, spoken lead-in, then an object-first switch command.
+  assert.deepEqual(
+    interpretGlobalVoiceCommand('前面是在闲聊。呃，现在把绘画窗口切换到季度项目里成碑报。'),
+    { kind: 'switch-session', query: '季度项目里成碑报', sessionContext: true },
+  )
+  assert.deepEqual(interpretGlobalVoiceCommand('现在把会话窗口切换到季度项目里程碑报告'), { kind: 'switch-session', query: '季度项目里程碑报告', sessionContext: true })
+  assert.deepEqual(interpretGlobalVoiceCommand('帮我把当前会话切到财务复核'), { kind: 'switch-session', query: '财务复核', sessionContext: true })
+  assert.deepEqual(interpretGlobalVoiceCommand('把绘画窗口切换到上一个会话'), { kind: 'switch-session', relative: true, direction: -1 })
+  assert.deepEqual(interpretGlobalVoiceCommand('切换会话到财务复核'), { kind: 'switch-session', query: '财务复核', sessionContext: true })
+  // Broad editing verbs are ordinary prompts, including in a final sentence.
+  for (const phrase of [
+    '请帮我润色这句英文。改成过去式。',
+    '把绘画改成水彩风格',
+    '把页面改成深色模式',
+    '帮我写一封邮件。改成正式语气。',
+    '总结今天的会议。改为按时间排序。',
+    '请帮我改一下这个设置。切换到静音模式。',
+    '帮我写个自动化脚本。切换到后台运行。',
+    '把窗口切到全屏',
+    '把页面切换到深色模式',
+    '把页面换到下一页',
+    '把屏幕切到横屏',
+    '把面板换到右边',
+    '把界面切到中文',
+    '把绘画换到水彩风格',
+  ]) assert.deepEqual(interpretGlobalVoiceCommand(phrase), { kind: 'prompt', text: phrase })
 })
 
 function makeRouterHarness() {
@@ -81,11 +108,12 @@ function makeRouterHarness() {
   const options = {
     t: (key, vars) => key + (vars ? ':' + JSON.stringify(vars) : ''),
     sessions, uiWorkspace, workspaces, layout,
+    matchSession: async (query, titles) => ({ match: await matchSessionTitle(query, titles) }),
     getPluginNavigation: () => ({ openList: () => openedPluginNavigation.push('openList') }),
     onStatus: (text, tone) => statuses.push([text, tone || 'info']),
     onStop: () => calls.push(['stop']),
   }
-  return { router: createGlobalVoiceRouter(options), calls, statuses, options, openedPluginNavigation }
+  return { router: createGlobalVoiceRouter(options), calls, statuses, options, openedPluginNavigation, rows, snapshot }
 }
 
 test('global router sends ordinary speech to the current session and explicit new-session speech to a new one', async () => {
@@ -145,6 +173,36 @@ test('global router switches only among sidebar-visible sessions and filters sub
   assert.equal(calls.length, 0)
 })
 
+test('natural object-first switch command with a misheard session title uses pinyin fuzzy matching', async () => {
+  const h = makeRouterHarness()
+  h.rows.s8 = { id: 's8', displayTitle: '季度项目里程碑报告', updatedAt: 60, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('s8')
+  const spoken = '前面是在闲聊。呃，现在把绘画窗口切换到季度项目里成碑报。'
+  const result = await h.router.handle(spoken)
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'switch-session')
+  assert.equal(result.sessionId, 's8')
+  assert.deepEqual(h.calls.shift(), ['open', 's8'])
+  assert.match(h.statuses.at(-1)[0], /globalSwitched:.*季度项目里程碑报告/)
+  // Exact title path uses the same natural object-first pattern.
+  const second = await h.router.handle('现在把会话窗口切换到季度项目里程碑报告')
+  assert.equal(second.sessionId, 's8')
+  // Fuzzy must not turn a nonsense title into a real one.
+  const miss = await h.router.handle('切换到不存在的客户会议')
+  assert.equal(miss.ok, false)
+  assert.equal(miss.reason, 'not-found')
+  // Weak "open/summarize ... 会话" must never use fuzzy matching: exact
+  // containment may open, but otherwise the original sentence is a prompt.
+  h.rows.s9 = { id: 's9', displayTitle: '项目复盘', updatedAt: 59, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('s9')
+  const task = '打开并总结今天的项目复盘会话'
+  const prompt = await h.router.handle(task)
+  assert.equal(prompt.action, 'prompt')
+  assert.equal(prompt.sessionId, 's8')
+  const last = h.calls.pop()
+  assert.deepEqual(last, ['prompt', 's8', [{ type: 'text', text: task }], 'queue'])
+})
+
 test('soft “open/return to … conversation” phrasing falls back to an ordinary prompt when no title matches', async () => {
   const { router, calls } = makeRouterHarness()
   const text = '打开并总结今天的会话'
@@ -183,7 +241,7 @@ test('global mode hands recognized text to the root sink without touching a Sess
   await ctrl.transcribeOne('eA==', 0)
   assert.deepEqual(received, ['打开插件市场'])
   assert.deepEqual(glossaryCalls, ['打开插件试场'])
-  assert.equal(requests[0].language, 'zh', 'auto becomes zh for a provider that supports Mandarin')
+  assert.equal(requests[0].language, 'auto', 'auto must stay auto so non-Mandarin languages are still detected')
   assert.deepEqual(ctrl.getSnapshot().lastCorrections, [{ from: '打开插件试场', to: '打开插件市场' }])
   assert.equal(inserts, 0, 'global mode must not write into the old per-session composer')
   // A dismissed startup/enrollment error and the last command result must not
@@ -193,6 +251,26 @@ test('global mode hands recognized text to the root sink without touching a Sess
   assert.equal(ctrl.getSnapshot().voiceError, '')
   assert.equal(ctrl.getSnapshot().globalStatus, '')
   assert.equal(ctrl.getSnapshot().enabled, false)
+})
+
+test('an explicit DSH language selection is forwarded unchanged', async () => {
+  const requests = []
+  const env = { current: { input: { phase: 'plain', draft: '', draftRev: 1 }, inputActions: {}, running: false, audio: { active: false } } }
+  const ctrl = new DictationController(env, {
+    voiceprint: { verify: async () => ({ match: true, score: 0.9, threshold: 0.55 }) },
+    transcribe: async (request) => { requests.push(request); return { ok: true, value: { text: '打开插件市场' } } },
+  })
+  ctrl.t = (key) => key
+  ctrl.resultSink = () => Promise.resolve()
+  ctrl.on = true
+  ctrl.mode = 'listen'
+  ctrl.catalog = {
+    selection: { providerId: 'p', language: 'en' },
+    providers: [{ id: 'p', name: 'SenseVoice', location: 'local', languages: ['auto', 'zh', 'en', 'yue', 'ja', 'ko'] }],
+  }
+  ctrl.busy = 1
+  await ctrl.transcribeOne('eA==', 0)
+  assert.equal(requests[0].language, 'en')
 })
 
 test('voiceRpc unwraps the Host envelope and throws on failures before the controller consumes it', async () => {

@@ -53,6 +53,32 @@ window.__ModuleLoader__.load({
       return 'dsh-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12)
     }
 
+    function stripGlobalVoiceLead(value) {
+      let text = String(value == null ? '' : value).trim()
+      const lead = /^(?:(?:嗯+|呃+|额+|啊+|哦+|噢+|那(?:个|么)?|那么|然后|接着|还有|顺便|另外|现在|好的?|行吧?|对的?|请你?|帮我|麻烦你?|给我)[，,、\s]*)/u
+      for (let i = 0; i < 24; i++) {
+        const next = text.replace(lead, '').trim()
+        if (next === text) break
+        text = next
+      }
+      return text
+    }
+
+    /** Normalize polite prefixes and "把会话窗口…" word order before matching a switch. */
+    function normalizeGlobalSwitchClause(value) {
+      let text = stripGlobalVoiceLead(value)
+      text = text.replace(
+        /^(?:(?:把|将|给)\s*)?(?:(?:当前|这个|那个|我的|我们的|咱们的?)\s*)*(?:(?:会话|对话|聊天)(?:\s*(?:窗口|页面|面板|界面|屏幕))?|绘画窗口)\s*(?=(?:切换到|切到|换到))/u,
+        '',
+      )
+      text = text.replace(/^(?:把|将|给)\s*(?=(?:切换到|切到|换到))/u, '')
+      text = text.replace(
+        /^(?:切换|换|转)(?:当前|这个|那个)?(?:会话|对话|聊天|绘画)(?:窗口|页面)?\s*(?:到|为|成|至)\s*(.+)$/u,
+        '切换到$1',
+      )
+      return stripGlobalVoiceLead(text)
+    }
+
     /**
      * Deterministic local commands for the global voice control surface. Anything
      * that is not recognized as a UI action is sent as a normal prompt.
@@ -61,36 +87,54 @@ window.__ModuleLoader__.load({
       const text = String(raw == null ? '' : raw).trim()
       if (text === '') return { kind: 'none' }
       const plain = text.replace(/[。.!！?？]+$/gu, '').replace(/\s+/g, ' ').trim()
-      if (/^(?:停止|关闭|退出|结束|别听了|别说了)(?:全局)?(?:语音(?:命令|控制)?|聆听)?$/u.test(plain)
-        || /^(?:stop|stop listening|stop voice(?: command)?|stop global voice)$/i.test(plain)) return { kind: 'stop' }
-      if (/^(?:返回|回到)(?:当前)?(?:会话|对话|聊天)(?:页面)?$/u.test(plain)
-        || /^(?:back to (?:the )?(?:conversation|chat))$/i.test(plain)) return { kind: 'panel', panel: null }
-      if (/^(?:请|帮我)?\s*(?:打开|进入|去|看看|切换到?)?\s*(?:插件市场|插件商店|插件管理(?:器|页面|页)?|插件页面|插件列表|插件页|插件)$/u.test(plain)
-        || /^(?:open|show|go to) (?:the )?(?:plugin market|plugin manager|plugins?)(?: page)?$/i.test(plain)) {
+      const core = stripGlobalVoiceLead(plain) || plain
+      // A spoken explanation may be followed by the actual command in its last
+      // sentence. Only accept a non-prompt tail; otherwise keep the whole task.
+      const sentences = plain.split(/[。！？!?；;\n]+/u).map(part => stripGlobalVoiceLead(part)).filter(Boolean)
+      if (sentences.length > 1) {
+        const tail = sentences[sentences.length - 1]
+        const tailIntent = interpretGlobalVoiceCommand(tail)
+        // A bare switch verb in a later sentence is also common ordinary prose
+        // ("…。切换到静音模式。"). Only accept a tail switch that explicitly
+        // names a conversation object (会话/对话/聊天… or 绘画窗口) in that sentence.
+        if (tailIntent.kind === 'switch-session') {
+          if (tailIntent.sessionContext === true && tailIntent.fallbackPrompt !== true) return tailIntent
+        } else if (tailIntent.kind !== 'prompt' && tailIntent.kind !== 'none') {
+          return tailIntent
+        }
+      }
+      if (/^(?:停止|关闭|退出|结束|别听了|别说了)(?:全局)?(?:语音(?:命令|控制)?|聆听)?$/u.test(core)
+        || /^(?:stop|stop listening|stop voice(?: command)?|stop global voice)$/i.test(core)) return { kind: 'stop' }
+      if (/^(?:返回|回到)(?:当前)?(?:会话|对话|聊天)(?:页面)?$/u.test(core)
+        || /^(?:back to (?:the )?(?:conversation|chat))$/i.test(core)) return { kind: 'panel', panel: null }
+      if (/^(?:请|帮我)?\s*(?:打开|进入|去|看看|切换到?)?\s*(?:插件市场|插件商店|插件管理(?:器|页面|页)?|插件页面|插件列表|插件页|插件)$/u.test(core)
+        || /^(?:open|show|go to) (?:the )?(?:plugin market|plugin manager|plugins?)(?: page)?$/i.test(core)) {
         return { kind: 'panel', panel: 'plugins' }
       }
-      if (/^(?:请|帮我)?\s*(?:打开|进入|去|看看|切换到?)?\s*(?:自动化任务|自动化|定时任务|计划任务|调度|任务列表)(?:页面|页)?$/u.test(plain)
-        || /^(?:open|show|go to) (?:the )?(?:scheduled tasks|schedules?|automation tasks?)(?: page)?$/i.test(plain)) {
+      if (/^(?:请|帮我)?\s*(?:打开|进入|去|看看|切换到?)?\s*(?:自动化任务|自动化|定时任务|计划任务|调度|任务列表)(?:页面|页)?$/u.test(core)
+        || /^(?:open|show|go to) (?:the )?(?:scheduled tasks|schedules?|automation tasks?)(?: page)?$/i.test(core)) {
         return { kind: 'panel', panel: 'schedules' }
       }
-      const newSession = plain.match(/^(?:请|帮我)?\s*(?:新建|创建|新开|开)(?:一个|个)?(?:新(?:的)?)?(?:会话|对话|聊天)(?:[，,：:\s]+(.*))?$/u)
-        || plain.match(/^(?:please\s+)?(?:(?:create|start|open|make)\s+(?:a\s+)?(?:new\s+)?|new\s+)(?:session|conversation|chat)(?:\s*[,:]\s*(.+))?$/i)
+      const newSession = core.match(/^(?:请|帮我)?\s*(?:新建|创建|新开|开)(?:一个|个)?(?:新(?:的)?)?(?:会话|对话|聊天)(?:[，,：:\s]+(.*))?$/u)
+        || core.match(/^(?:please\s+)?(?:(?:create|start|open|make)\s+(?:a\s+)?(?:new\s+)?|new\s+)(?:session|conversation|chat)(?:\s*[,:]\s*(.+))?$/i)
       if (newSession) {
         const prompt = newSession[1] && newSession[1].trim() !== '' ? newSession[1].trim() : ''
         // `plain` strips terminal punctuation for matching; keep the user's
         // original wording/punctuation in the prompt by slicing the raw text.
         return prompt !== '' ? { kind: 'new-session', prompt: text.slice(text.indexOf(prompt)).trim() } : { kind: 'new-session' }
       }
-      if (/^(?:新会话|新对话|新聊天)$/u.test(plain)) return { kind: 'new-session' }
-      const relative = plain.match(/^(?:请|帮我)?\s*(?:切换到|切到|换到|转到|回到|返回|去|打开)?\s*(上一个|下一个)(?:会话|对话|聊天)?$/u)
+      if (/^(?:新会话|新对话|新聊天)$/u.test(core)) return { kind: 'new-session' }
+      const normalized = normalizeGlobalSwitchClause(core)
+      const hasSessionContext = normalized !== core
+      const relative = normalized.match(/^(?:请|帮我)?\s*(?:切换到|切到|换到|转到|回到|返回|去|打开|进入)?\s*(上一个|下一个)(?:会话|对话|聊天)?$/u)
       if (relative) return { kind: 'switch-session', relative: true, direction: relative[1] === '上一个' ? -1 : 1 }
-      const relativeEn = plain.match(/^(?:please\s+)?(?:switch to|go to|open|take me to)\s+(?:the\s+)?(previous|next)\s+(?:session|conversation|chat)$/i)
+      const relativeEn = core.match(/^(?:please\s+)?(?:switch to|go to|open|take me to)\s+(?:the\s+)?(previous|next)\s+(?:session|conversation|chat)$/i)
       if (relativeEn) return { kind: 'switch-session', relative: true, direction: relativeEn[1].toLowerCase() === 'previous' ? -1 : 1 }
       // Only explicit switch verbs may omit a trailing “会话/对话/聊天”.
       // Broad verbs such as “回到…继续分析/去查一下…” must stay ordinary prompts.
-      const switchCommand = plain.match(/^(?:请|帮我)?\s*(?:切换到|切到|换到)\s*(.+)$/u)
-        || plain.match(/^(?:please\s+)?switch\s+to\s+(.+)$/i)
-      const openNamed = switchCommand ? null : plain.match(/^(?:请|帮我)?\s*(?:回到|返回|去|打开|进入)\s*(.+?)(?:会话|对话|聊天)$/u)
+      const switchCommand = normalized.match(/^(?:切换到|切到|换到)\s*(.+)$/u)
+        || core.match(/^(?:please\s+)?switch\s+to\s+(.+)$/i)
+      const openNamed = switchCommand ? null : normalized.match(/^(?:请|帮我)?\s*(?:回到|返回|去|打开|进入)\s*(.+?)(?:会话|对话|聊天)$/u)
       const queryRaw = switchCommand ? switchCommand[1] : (openNamed ? openNamed[1] : '')
       if (queryRaw !== '') {
         const query = queryRaw.trim().replace(/^[«「“"'']+|[»」”"'']+$/gu, '')
@@ -99,7 +143,7 @@ window.__ModuleLoader__.load({
           // “打开/回到…会话” is a weaker cue than “切换到…”: if no title
           // matches, the router falls back to sending it as an ordinary prompt.
           return switchCommand
-            ? { kind: 'switch-session', query }
+            ? { kind: 'switch-session', query, ...(hasSessionContext ? { sessionContext: true } : {}) }
             : { kind: 'switch-session', query, fallbackPrompt: true }
         }
       }
@@ -168,7 +212,7 @@ window.__ModuleLoader__.load({
         }
         return { ok: true, action: prompt ? 'new-session-prompt' : 'new-session', sessionId: id }
       }
-      const switchSession = (cmd) => {
+      const switchSession = async (cmd) => {
         const state = listState()
         let archived = new Set()
         try {
@@ -195,9 +239,23 @@ window.__ModuleLoader__.load({
           const query = String(cmd.query).toLowerCase().replace(/\s+/g, '')
           const matches = recent.filter(row => String(row.displayTitle || row.title || row.id).toLowerCase().replace(/\s+/g, '').includes(query))
           if (matches.length === 0) {
-            return { ok: false, action: 'switch-session', reason: 'not-found' }
+            // Exact/substring failed. The user may have spoken a title with
+            // homophones or one missing syllable; ask the local Host for a
+            // tone-bearing pinyin match among the same visible rows.
+            let fuzzy = null
+            try {
+              if (typeof opts.matchSession === 'function' && !cmd.fallbackPrompt) {
+                const found = await opts.matchSession(String(cmd.query), recent.map(row => String(row.displayTitle || row.title || row.id)))
+                if (found && found.match && found.match.ambiguous !== true && Number.isInteger(found.match.index)) {
+                  fuzzy = recent[found.match.index] || null
+                }
+              }
+            } catch (_) { /* fuzzy lookup is local and optional; exact misses still report */ }
+            if (!fuzzy) return { ok: false, action: 'switch-session', reason: 'not-found' }
+            target = fuzzy
+          } else {
+            target = matches.find(row => row.id !== current) || matches[0]
           }
-          target = matches.find(row => row.id !== current) || matches[0]
         }
         if (!target) {
           return { ok: false, action: 'switch-session', reason: 'no-session' }
@@ -244,7 +302,7 @@ window.__ModuleLoader__.load({
         try {
           if (cmd.kind === 'panel') return openPanel(cmd)
           if (cmd.kind === 'switch-session') {
-            const switched = switchSession(cmd)
+            const switched = await switchSession(cmd)
             if (!switched.ok && switched.reason === 'not-found') {
               if (cmd.fallbackPrompt) return await sendCurrent(String(raw).trim())
               notify('globalSessionNotFound', { query: cmd.query }, 'error')
@@ -1593,14 +1651,10 @@ window.__ModuleLoader__.load({
           this.abort = controller
           const request = { audioBase64: base64 }
           if (cat.selection.providerId) request.providerId = cat.selection.providerId
-          const selectedProvider = (cat.providers || []).find(provider => provider.id === cat.selection.providerId)
-          const selectedLanguages = selectedProvider && Array.isArray(selectedProvider.languages) ? selectedProvider.languages : []
-          // Speak Mandarin by default when the UI is on `auto`. Providers that
-          // only declare `auto` (for example cloud DeepSeek) receive auto from
-          // the Host anyway, so this never sends a hint they reject.
-          let language = cat.selection.language
-          if ((!language || language === 'auto') && selectedLanguages.includes('zh')) language = 'zh'
-          if (language) request.language = language
+          // Respect DSH's own speech-language selection. In particular, keep
+          // `auto` as auto: forcing zh here would stop the provider's built-in
+          // English/Cantonese/Japanese/Korean language detection.
+          if (cat.selection.language) request.language = cat.selection.language
           const result = await this.services.transcribe(request, controller.signal)
           if (gen !== this.epoch || seq !== this.utteranceSeq || !this.on) return
           if (!result || result.ok !== true) {
@@ -2119,6 +2173,7 @@ window.__ModuleLoader__.load({
           voiceprint,
           streaming,
           glossary: text => voiceRpc('glossary/refine', { text }),
+          matchSession: (query, titles) => voiceRpc('glossary/match-session', { query, titles }),
         }
         // One controller lives for the whole page/profile lifetime. Session-scoped
         // components unmount whenever you switch sessions; a root-scoped voice
@@ -2140,6 +2195,7 @@ window.__ModuleLoader__.load({
           uiWorkspace: scope.uiWorkspace,
           workspaces: scope.workspaces,
           layout: scope.layout,
+          matchSession: globalServices.matchSession,
           getPluginNavigation: () => (typeof scope.get === 'function' ? scope.get('pluginNavigation') : undefined),
           onStatus: (text, tone) => controller.set({ globalStatus: text, globalTone: tone || 'info' }),
           onStop: () => controller.turnOff(controller.t('cancelled')),

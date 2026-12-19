@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 (2026-12-19)
+
+- **Language regression fix**: stop forcing `zh` when DSH speech selection is `auto`. The final transcription request now forwards `selection.language` unchanged, letting the provider's own multilingual detection work (SenseVoice advertises auto/zh/en/yue/ja/ko); an explicit DSH language choice remains authoritative. The Chinese streaming preview is unchanged.
+- **Natural spoken switch commands**: strip spoken lead-ins (嗯/呃/现在/请/帮我…), accept object-first phrases only with an explicit session object such as `会话/对话/聊天[…窗口]` or `绘画窗口`: `现在把会话窗口切换到…` / `把绘画窗口切换到…`. Generic window/page/painting edits (`把窗口切到全屏`, `把页面切换到深色模式`, `把绘画换到水彩风格`) and bare switches in a later sentence (`…。切换到静音模式。`) remain ordinary prompts. A last-sentence switch is accepted only when that sentence explicitly names a session object.
+- **Fuzzy session titles** via local pinyin-pro RPC: exact/substring first, then tone-bearing pinyin token edit-distance matching with a confidence margin (example: the synthetic `季度项目里成碑报` → `季度项目里程碑报告`). Boundary-safe token comparison and length normalization prevent short-title hijacking. Fuzzy is never used for weak “open/summarize … 会话” cues; those fall back to a prompt. Ambiguous or low-confidence matches refuse instead of switching; hidden/archived/blank rows stay excluded. Matcher input is capped on NFKC-normalized lengths (query/title 256 code points, 12,000 total title chars, 2,000,000 DP cells); the loop yields after every title and honors AbortSignal promptly.
+- Tests now 74 (3 new: language auto preservation explicit language, natural command + fuzzy route, and title matcher/negative cases).
+
 ## 0.4.0 (2026-12-19)
 
 - Mandarin accuracy pass 1: final ASR requests now hint `zh` when DSH speech is on `auto` and the chosen provider advertises Mandarin; providers that only accept `auto` still receive `auto`. The user's explicit language setting is respected.

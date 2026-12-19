@@ -44,9 +44,8 @@ export function apply(ctx) {
     const scoped = extendWithService(child, 'webServer')
     const connection = scoped.connection
     const dispose = connection.rpc.handle(VOICEPRINT_CHANNEL, (endpoint, payload, signal) => {
-      void signal
       if (typeof endpoint === 'string' && endpoint.startsWith('stream/')) return streaming.rpc(endpoint, payload)
-      if (typeof endpoint === 'string' && endpoint.startsWith('glossary/')) return glossary.rpc(endpoint, payload)
+      if (typeof endpoint === 'string' && endpoint.startsWith('glossary/')) return glossary.rpc(endpoint, payload, signal)
       if (endpoint === 'emotion/remember') {
         const stored = voiceTone.remember(payload || {})
         if (stored !== null) return { ok: true, value: { stored: true, label: stored.label, zh: stored.zh } }

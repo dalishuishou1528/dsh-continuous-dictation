@@ -1,6 +1,6 @@
 {
   "name": "dsh-continuous-dictation",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "DSH continuous voice commands: local voiceprint gate, always-on streaming preview, complete-sentence auto-send, and read-aloud echo pause.",

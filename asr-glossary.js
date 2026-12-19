@@ -61,6 +61,111 @@ function isHanPhrase(chars) {
   return chars.length > 0 && chars.every(ch => ch.codePointAt(0) >= 0x3400 && ch.codePointAt(0) <= 0x9fff)
 }
 
+const SESSION_MATCH_LIMITS = Object.freeze({
+  query: 256,
+  title: 256,
+  titles: 500,
+  totalChars: 12000,
+  dpCells: 2000000,
+})
+
+function normalizeTitleForMatch(value) {
+  return Array.from(String(value == null ? '' : value).normalize('NFKC').toLowerCase())
+    .filter(ch => /[\p{L}\p{N}]/u.test(ch))
+    .join('')
+}
+
+function sessionMatchInputError(query, titles) {
+  if (typeof query !== 'string' || query.length > SESSION_MATCH_LIMITS.query) return 'query'
+  if (!Array.isArray(titles) || titles.length > SESSION_MATCH_LIMITS.titles) return 'titles'
+  // NFKC can expand one code point into many (e.g. U+FDFA -> 15 letters).
+  // Budget the post-normalization code-point count, not raw UTF-16 length.
+  const normalizedQueryLength = Array.from(normalizeTitleForMatch(query)).length
+  if (normalizedQueryLength > SESSION_MATCH_LIMITS.query) return 'normalized-query'
+  let totalChars = 0
+  let dpCells = 0
+  for (const title of titles) {
+    if (typeof title !== 'string' || title.length > SESSION_MATCH_LIMITS.title) return 'title'
+    const normalizedTitleLength = Array.from(normalizeTitleForMatch(title)).length
+    if (normalizedTitleLength > SESSION_MATCH_LIMITS.title) return 'normalized-title'
+    totalChars += normalizedTitleLength
+    dpCells += normalizedTitleLength * normalizedQueryLength
+    if (totalChars > SESSION_MATCH_LIMITS.totalChars || dpCells > SESSION_MATCH_LIMITS.dpCells) return 'budget'
+  }
+  return null
+}
+
+function pinyinTokens(text) {
+  const tokens = pinyin(text, { type: 'array', toneType: 'num' })
+  return Array.isArray(tokens) ? tokens.map(String) : []
+}
+
+function tokenDistance(left, right) {
+  let previous = Array.from({ length: right.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= left.length; i++) {
+    const current = [i]
+    for (let j = 1; j <= right.length; j++) {
+      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1))
+    }
+    previous = current
+  }
+  return previous[right.length]
+}
+
+/**
+ * Fuzzy title matching only for explicit "switch session" commands. Homophone
+ * spelling errors use tone-bearing pinyin **tokens**: there is no raw character
+ * substring comparison, so a boundary-spanning syllable cannot match. All
+ * candidates use the same normalized token edit-distance score (shorter,
+ * merely-contained titles do not get an artificially high fixed score).
+ * A score below 0.82 or a fuzzy tie within 0.06 is ambiguous and rejected.
+ * Work is bounded by character/token/DP budgets and yields periodically so a
+ * caller's AbortSignal is honored.
+ * @param {unknown} query
+ * @param {unknown} titles
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<{ index: number, title: string, score: number, kind: string, ambiguous: boolean } | null>}
+ */
+export async function matchSessionTitle(query, titles, signal) {
+  if (sessionMatchInputError(query, titles) !== null) return null
+  const wanted = normalizeTitleForMatch(query)
+  if (wanted === '') return null
+  const wantedPinyin = pinyinTokens(wanted)
+  const ranked = []
+  for (let index = 0; index < titles.length; index++) {
+    if (signal && signal.aborted) return null
+    const raw = titles[index]
+    const title = normalizeTitleForMatch(raw)
+    if (title === '') continue
+    let score = 0
+    let kind = ''
+    if (title === wanted) {
+      score = 1
+      kind = 'exact'
+    } else if (wanted.length >= 3 && title.includes(wanted)) {
+      score = 0.97
+      kind = 'contains'
+    } else if (wanted.length >= 3 && title.length >= 3) {
+      const titlePinyin = pinyinTokens(title)
+      const distance = tokenDistance(titlePinyin, wantedPinyin)
+      const length = Math.max(titlePinyin.length, wantedPinyin.length)
+      score = length > 0 ? 1 - distance / length : 0
+      if (score > 0) kind = 'pinyin-edit'
+    }
+    if (score > 0) ranked.push({ index, title: raw, score: Number(score.toFixed(4)), kind })
+    // Yield after every title so AbortSignal timers run promptly and the Host
+    // event loop stays responsive even near the DP budget.
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  if (signal && signal.aborted) return null
+  ranked.sort((a, b) => b.score - a.score || a.index - b.index)
+  const best = ranked[0]
+  if (!best || best.score < 0.82) return null
+  const fuzzy = best.kind === 'pinyin-edit'
+  const ambiguous = fuzzy && ranked[1] !== undefined && best.score - ranked[1].score < 0.06
+  return { ...best, ambiguous }
+}
+
 /**
  * @param {object} [options]
  * @param {string} [options.filePath] optional user glossary JSON (`{terms:[],replace:{},protect:[]}`)
@@ -208,7 +313,7 @@ export function createGlossaryService(options = {}) {
     return { text: current, corrections, glossaryVersion: String(cfg.stamp) }
   }
 
-  function rpc(endpoint, payload) {
+  async function rpc(endpoint, payload, signal) {
     try {
       if (endpoint === 'glossary/refine') {
         const text = payload && typeof payload === 'object' ? payload.text : undefined
@@ -216,6 +321,18 @@ export function createGlossaryService(options = {}) {
           return { ok: false, error: { code: 'glossary/bad-input', message: '无效的转写文本', details: {} } }
         }
         return { ok: true, value: refine(text) }
+      }
+      if (endpoint === 'glossary/match-session') {
+        const query = payload && typeof payload === 'object' ? payload.query : undefined
+        const titles = payload && typeof payload === 'object' ? payload.titles : undefined
+        if (sessionMatchInputError(query, titles) !== null) {
+          return { ok: false, error: { code: 'glossary/bad-session-match', message: '无效的会话标题匹配请求', details: {} } }
+        }
+        const match = await matchSessionTitle(query, titles, signal)
+        if (signal && signal.aborted) {
+          return { ok: false, error: { code: 'glossary/aborted', message: '会话标题匹配已取消', details: {} } }
+        }
+        return { ok: true, value: { match } }
       }
       if (endpoint === 'glossary/status') {
         const cfg = readConfig()
