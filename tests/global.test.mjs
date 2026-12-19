@@ -349,6 +349,171 @@ test('only the 找 lead removes 到/一下; real titles beginning with those wor
   assert.deepEqual(h.calls.shift(), ['prompt', 'yixia', [{ type: 'text', text: '你好' }], 'queue'])
 })
 
+test('a clear session-name prefix routes the text to that session without saying switch first', async () => {
+  const h = makeRouterHarness()
+  const sent = await h.router.handle('财务复核，把上个月流水再核一下。')
+  assert.equal(sent.ok, true)
+  assert.equal(sent.action, 'send-to-session')
+  assert.equal(sent.sessionId, 's1')
+  assert.deepEqual(h.calls.shift(), ['open', 's1'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's1', [{ type: 'text', text: '把上个月流水再核一下。' }], 'queue'])
+  assert.match(h.statuses.at(-1)[0], /globalSent:.*财务复核/)
+
+  h.rows.s8 = { id: 's8', displayTitle: '季度项目里程碑报告', updatedAt: 60, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('s8')
+  const fuzzy = await h.router.handle('季度项目里成碑报，第四条请写得更清楚')
+  assert.equal(fuzzy.ok, true)
+  assert.equal(fuzzy.sessionId, 's8')
+  assert.deepEqual(h.calls.shift(), ['open', 's8'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's8', [{ type: 'text', text: '第四条请写得更清楚' }], 'queue'])
+})
+
+test('a title mentioned only in the middle asks for confirmation before sending anywhere', async () => {
+  const h = makeRouterHarness()
+  const text = '请把财务复核上个月的数据整理成表格'
+  const asked = await h.router.handle(text)
+  assert.equal(asked.ok, true)
+  assert.equal(asked.action, 'await-target-confirm')
+  assert.equal(asked.candidate, 's1')
+  assert.equal(h.calls.length, 0, 'nothing may be sent before confirmation')
+  assert.match(h.statuses.at(-1)[0], /globalConfirmTarget:.*财务复核/)
+
+  const confirmed = await h.router.handle('确认')
+  assert.equal(confirmed.ok, true)
+  assert.equal(confirmed.action, 'send-to-session')
+  assert.equal(confirmed.sessionId, 's1')
+  assert.deepEqual(h.calls.shift(), ['open', 's1'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's1', [{ type: 'text', text }], 'queue'])
+})
+
+test('multiple mentioned sessions and cancellation stay held instead of guessing or sending to current', async () => {
+  const h = makeRouterHarness()
+  const text = '请把财务复核和产品发布准备的资料整理到一起'
+  const asked = await h.router.handle(text)
+  assert.equal(asked.action, 'await-target-confirm')
+  assert.deepEqual([...asked.candidates].sort(), ['s1', 's2'])
+  assert.equal(h.calls.length, 0)
+  assert.match(h.statuses.at(-1)[0], /globalTargetAmbiguous:/)
+  assert.ok(h.statuses.at(-1)[0].includes('财务复核') && h.statuses.at(-1)[0].includes('产品发布准备'))
+  const stillAsked = await h.router.handle('确认')
+  assert.equal(stillAsked.action, 'await-target-confirm')
+  assert.equal(stillAsked.reason, 'need-selection')
+  assert.equal(h.calls.length, 0)
+  const chosen = await h.router.handle('财务复核')
+  assert.equal(chosen.ok, true)
+  assert.equal(chosen.action, 'send-to-session')
+  assert.equal(chosen.sessionId, 's1')
+  assert.deepEqual(h.calls.shift(), ['open', 's1'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's1', [{ type: 'text', text }], 'queue'])
+
+  const h2 = makeRouterHarness()
+  const question = await h2.router.handle('请把财务复核上个月的数据整理成表格')
+  assert.equal(question.action, 'await-target-confirm')
+  const cancelled = await h2.router.handle('取消')
+  assert.equal(cancelled.ok, true)
+  assert.equal(cancelled.action, 'cancel-target')
+  assert.equal(h2.calls.length, 0, 'cancel must not send to current or target')
+  assert.match(h2.statuses.at(-1)[0], /globalTargetCancelled/)
+})
+
+test('a new sentence mentioning the same title replaces pending instead of confirming the old prompt', async () => {
+  const h = makeRouterHarness()
+  await h.router.handle('请把财务复核上个月的数据整理成表格')
+  assert.equal(h.calls.length, 0)
+  const fresh = await h.router.handle('请让财务复核把新的报表发我')
+  assert.equal(fresh.action, 'await-target-confirm')
+  assert.equal(fresh.candidate, 's1')
+  assert.equal(h.calls.length, 0)
+  const newest = await h.router.handle('确认')
+  assert.equal(newest.action, 'send-to-session')
+  assert.equal(newest.sessionId, 's1')
+  assert.deepEqual(h.calls.shift(), ['open', 's1'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 's1', [{ type: 'text', text: '请让财务复核把新的报表发我' }], 'queue'])
+
+  const h2 = makeRouterHarness()
+  await h2.router.handle('请把财务复核上个月的数据整理成表格')
+  const prefix = await h2.router.handle('财务复核，把新的报表发我')
+  assert.equal(prefix.action, 'send-to-session')
+  assert.equal(prefix.sessionId, 's1')
+  assert.deepEqual(h2.calls.shift(), ['open', 's1'])
+  assert.deepEqual(h2.calls.shift(), ['prompt', 's1', [{ type: 'text', text: '把新的报表发我' }], 'queue'])
+})
+
+test('auto prefix routing never guesses when exact or literal title matches are not unique', async () => {
+  const h = makeRouterHarness()
+  h.rows.dup = { id: 'dup', displayTitle: '财务复核', updatedAt: 600, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('dup')
+  const duplicate = await h.router.handle('财务复核，把上个月流水再核一下。')
+  assert.equal(duplicate.ok, false)
+  assert.equal(duplicate.reason, 'ambiguous')
+  assert.equal(h.calls.length, 0)
+
+  const h2 = makeRouterHarness()
+  h2.rows.s1.displayTitle = '预算复核'
+  h2.rows.a = { id: 'a', displayTitle: '财务复核报告', updatedAt: 500, retainedBy: { mainView: 0 } }
+  h2.rows.b = { id: 'b', displayTitle: '财务复核摘要', updatedAt: 400, retainedBy: { mainView: 0 } }
+  h2.snapshot.ids.push('a', 'b')
+  const multiple = await h2.router.handle('财务复核，把上个月流水再核一下。')
+  assert.equal(multiple.action, 'await-target-confirm')
+  assert.deepEqual([...multiple.candidates].sort(), ['a', 'b'])
+  assert.equal(h2.calls.length, 0)
+  const chosen = await h2.router.handle('财务复核报告')
+  assert.equal(chosen.action, 'send-to-session')
+  assert.equal(chosen.sessionId, 'a')
+  assert.deepEqual(h2.calls.shift(), ['open', 'a'])
+  assert.deepEqual(h2.calls.shift(), ['prompt', 'a', [{ type: 'text', text: '把上个月流水再核一下。' }], 'queue'])
+})
+
+test('confirmation rechecks visibility; archived targets are refused and expired confirmations are not prompts', async () => {
+  const h = makeRouterHarness()
+  await h.router.handle('请把财务复核上个月的数据整理成表格')
+  const original = h.options.workspaces.list.getSnapshot
+  h.options.workspaces.list.getSnapshot = () => {
+    const snapshot = original()
+    snapshot.archivedSessionIds.add('s1')
+    return snapshot
+  }
+  const archived = await h.router.handle('确认')
+  assert.equal(archived.ok, false)
+  assert.equal(archived.reason, 'not-visible')
+  assert.equal(h.calls.length, 0)
+  assert.match(h.statuses.at(-1)[0], /globalTargetUnavailable/)
+
+  const h2 = makeRouterHarness()
+  h2.options.pendingTargetTtlMs = 30
+  await h2.router.handle('请把财务复核上个月的数据整理成表格')
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.match(h2.statuses.at(-1)[0], /globalTargetExpired/)
+  const late = await h2.router.handle('确认')
+  assert.equal(late.action, 'target-expired')
+  assert.equal(h2.calls.length, 0)
+})
+
+test('prefix uniqueness uses the matcher’s punctuation-insensitive key, not only raw includes', async () => {
+  const h = makeRouterHarness()
+  h.rows.a = { id: 'a', displayTitle: '财务复核：报告A', updatedAt: 100, retainedBy: { mainView: 0 } }
+  h.rows.b = { id: 'b', displayTitle: '财务复核-报告B', updatedAt: 500, retainedBy: { mainView: 0 } }
+  h.snapshot.ids.push('a', 'b')
+  const ambiguousContains = await h.router.handle('财务复核报告，把上个月流水再核一下。')
+  assert.equal(ambiguousContains.action, 'await-target-confirm')
+  assert.deepEqual([...ambiguousContains.candidates].sort(), ['a', 'b'])
+  assert.equal(h.calls.length, 0)
+  const picked = await h.router.handle('财务复核报告B')
+  assert.equal(picked.action, 'send-to-session')
+  assert.equal(picked.sessionId, 'b')
+  assert.deepEqual(h.calls.shift(), ['open', 'b'])
+  assert.deepEqual(h.calls.shift(), ['prompt', 'b', [{ type: 'text', text: '把上个月流水再核一下。' }], 'queue'])
+
+  const h2 = makeRouterHarness()
+  h2.rows.oldA = { id: 'oldA', displayTitle: '财务复核（旧）', updatedAt: 100, retainedBy: { mainView: 0 } }
+  h2.rows.oldB = { id: 'oldB', displayTitle: '财务复核·旧', updatedAt: 500, retainedBy: { mainView: 0 } }
+  h2.snapshot.ids.push('oldA', 'oldB')
+  const ambiguousExact = await h2.router.handle('财务复核旧，请整理。')
+  assert.equal(ambiguousExact.ok, false)
+  assert.equal(ambiguousExact.reason, 'ambiguous')
+  assert.equal(h2.calls.length, 0)
+})
+
 test('soft “open/return to … conversation” phrasing falls back to an ordinary prompt when no title matches', async () => {
   const { router, calls } = makeRouterHarness()
   const text = '打开并总结今天的会话'
@@ -393,7 +558,10 @@ test('global mode hands recognized text to the root sink without touching a Sess
   // A dismissed startup/enrollment error and the last command result must not
   // stick across an explicit stop/start cycle.
   ctrl.set({ voiceError: 'enroll failed', globalStatus: 'old result' })
+  let turnOffCalls = 0
+  ctrl.onTurnOff = () => { turnOffCalls += 1 }
   ctrl.turnOff('dismissed')
+  assert.equal(turnOffCalls, 1, 'controller turnOff must notify the pending-target cleanup hook')
   assert.equal(ctrl.getSnapshot().voiceError, '')
   assert.equal(ctrl.getSnapshot().globalStatus, '')
   assert.equal(ctrl.getSnapshot().enabled, false)

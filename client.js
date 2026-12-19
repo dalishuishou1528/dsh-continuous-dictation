@@ -250,7 +250,11 @@ window.__ModuleLoader__.load({
         }
         return { ok: true, action: prompt ? 'new-session-prompt' : 'new-session', sessionId: id }
       }
-      const switchSession = async (cmd, options = {}) => {
+      const normalizeSessionKey = (value) => String(value == null ? '' : value).normalize('NFKC').toLowerCase().replace(/\s+/g, '')
+      const normalizeSessionMatchKey = (value) => Array.from(String(value == null ? '' : value).normalize('NFKC').toLowerCase())
+        .filter(ch => /[\p{L}\p{N}]/u.test(ch))
+        .join('')
+      const visibleSessions = () => {
         const state = listState()
         let archived = new Set()
         try {
@@ -266,6 +270,10 @@ window.__ModuleLoader__.load({
           && row.origin !== 'subagent' && row.origin !== 'side' && !archived.has(row.id)
           && !(row.blank && row.id !== current))
         const recent = [...rows].sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+        return { recent, current }
+      }
+      const switchSession = async (cmd, options = {}) => {
+        const { recent, current } = visibleSessions()
         let target
         if (cmd.relative) {
           const index = recent.findIndex(row => row.id === current)
@@ -274,9 +282,8 @@ window.__ModuleLoader__.load({
         } else if (!cmd.query) {
           target = recent.find(row => row.id !== current) || recent[0]
         } else {
-          const normalizeTitle = value => String(value == null ? '' : value).normalize('NFKC').toLowerCase().replace(/\s+/g, '')
-          const query = normalizeTitle(cmd.query)
-          const titles = recent.map(row => normalizeTitle(row.displayTitle || row.title || row.id))
+          const query = normalizeSessionKey(cmd.query)
+          const titles = recent.map(row => normalizeSessionKey(row.displayTitle || row.title || row.id))
           const exactMatches = recent.filter((_, index) => titles[index] === query)
           let matches = recent.filter((_, index) => titles[index].includes(query))
           if (options.strict === true) {
@@ -338,7 +345,184 @@ window.__ModuleLoader__.load({
         return { ok: true, action: 'prompt', sessionId: current }
       }
 
+      let pendingTarget = null
+      let pendingExpiryTimer = null
+      let pendingExpiredAt = 0
+      const clearPending = () => {
+        pendingTarget = null
+        if (pendingExpiryTimer !== null) { clearTimeout(pendingExpiryTimer); pendingExpiryTimer = null }
+      }
+      const deliverToTarget = async (target, prompt) => {
+        const targetId = typeof target === 'string' ? target : target.id
+        const stillVisible = visibleSessions().recent.some(row => row.id === targetId)
+        if (!stillVisible) {
+          notify('globalTargetUnavailable', null, 'error')
+          return { ok: false, action: 'send-to-session', reason: 'not-visible' }
+        }
+        opts.uiWorkspace.openSession(targetId)
+        notify('globalSwitched', { title: titleOf(targetId) })
+        notify('globalSending')
+        ensureAccepted(await promptInto(targetId, prompt))
+        notify('globalSent', { title: titleOf(targetId) })
+        return { ok: true, action: 'send-to-session', sessionId: targetId }
+      }
+
+      const pendingTtl = () => Number.isFinite(opts.pendingTargetTtlMs) ? Math.max(20, opts.pendingTargetTtlMs) : 60000
+      const pendingConfirm = /^(?:确认|确定|确认发送|发送|发吧|是的|是|对的?|好|好的|没错|就这个|就是它)(?:吧|呀|啊)?$/u
+      const pendingCancel = /^(?:取消|取消发送|算了|不是|不对|不是的|不发|不要发|别发|不用了|否|不要)(?:吧|了)?$/u
+      const schedulePendingExpiry = () => {
+        if (pendingExpiryTimer !== null) clearTimeout(pendingExpiryTimer)
+        const pending = pendingTarget
+        pendingExpiryTimer = setTimeout(() => {
+          if (pendingTarget !== pending) return
+          pendingTarget = null
+          pendingExpiryTimer = null
+          pendingExpiredAt = Date.now()
+          notify('globalTargetExpired')
+        }, pendingTtl())
+        if (pendingExpiryTimer && typeof pendingExpiryTimer.unref === 'function') pendingExpiryTimer.unref()
+      }
+      const setPendingTarget = (prompt, candidates) => {
+        clearPending()
+        pendingExpiredAt = 0
+        pendingTarget = { prompt, candidates, at: Date.now() }
+        schedulePendingExpiry()
+      }
+      const pendingSelection = (reply, candidates) => {
+        const compactKey = value => normalizeSessionKey(value).replace(/[\p{P}\p{S}]/gu, '')
+        const compactReply = compactKey(reply)
+        const direct = candidates.filter(item => compactKey(item.title) === compactReply)
+        if (direct.length > 0) return direct
+        const core = compactReply.replace(/^(?:确认发给|确认是|就是|发给|发送给|选择|选|是|对|就|要|给)+/u, '').replace(/(?:吧|啊|呀|了)$/u, '')
+        return core === '' ? [] : candidates.filter(item => compactKey(item.title) === core)
+      }
+      const handlePendingReply = async (raw) => {
+        const reply = String(raw).trim().replace(/[。.!！?？]+$/gu, '').trim()
+        const compact = reply.replace(/\s+/g, '')
+        if (!pendingTarget) {
+          if (pendingExpiredAt !== 0) {
+            const recentExpiry = Date.now() - pendingExpiredAt <= 120000
+            const wasAnswer = pendingConfirm.test(compact) || pendingCancel.test(compact)
+            pendingExpiredAt = 0
+            if (recentExpiry && wasAnswer) {
+              notify('globalTargetExpired')
+              return { ok: true, action: 'target-expired' }
+            }
+          }
+          return null
+        }
+        if (Date.now() - pendingTarget.at > pendingTtl()) {
+          clearPending()
+          pendingExpiredAt = Date.now()
+          notify('globalTargetExpired')
+          if (pendingConfirm.test(compact) || pendingCancel.test(compact)) return { ok: true, action: 'target-expired' }
+          return null
+        }
+        if (pendingCancel.test(compact) || /^(?:不是|不对|别|不要|不用|取消|不发)/u.test(compact)) {
+          clearPending()
+          notify('globalTargetCancelled')
+          return { ok: true, action: 'cancel-target' }
+        }
+        if (pendingConfirm.test(compact)) {
+          if (pendingTarget.candidates.length === 1) {
+            const pending = pendingTarget
+            clearPending()
+            return await deliverToTarget(pending.candidates[0], pending.prompt)
+          }
+          notify('globalTargetAmbiguous', { titles: pendingTarget.candidates.map(item => item.title).join('、') })
+          return { ok: true, action: 'await-target-confirm', reason: 'need-selection' }
+        }
+        const hits = pendingSelection(reply, pendingTarget.candidates)
+        if (hits.length === 1) {
+          const pending = pendingTarget
+          clearPending()
+          return await deliverToTarget(hits[0], pending.prompt)
+        }
+        if (hits.length > 1) {
+          notify('globalTargetAmbiguous', { titles: hits.map(item => item.title).join('、') })
+          return { ok: true, action: 'await-target-confirm', reason: 'need-selection' }
+        }
+        clearPending()
+        pendingExpiredAt = 0
+        return null
+      }
+
+      /**
+       * Before treating a generic prompt as current-session text, look for a
+       * visible session title explicitly addressed in it. "标题，正文" (including
+       * a fuzzy spelling of the title) is a confident direct send. A title men-
+       * tioned elsewhere is less clear: hold the text and ask for confirmation.
+       */
+      const routePromptByMention = async (text) => {
+        const { recent } = visibleSessions()
+        if (recent.length === 0) return await sendCurrent(text)
+        const titles = recent.map(row => String(row.displayTitle || row.title || row.id))
+        const lead = stripGlobalVoiceLead(String(text).trim()) || String(text).trim()
+        const boundary = lead.match(/^(.{1,120}?)(?:[，,：:、；;]|\s+)\s*(.+)$/u)
+        if (boundary) {
+          const address = boundary[1].trim().replace(/^@/u, '').replace(/[，,：:、；;。.\s]+$/u, '').trim()
+          // Use exactly the host matcher's punctuation-insensitive key for
+          // uniqueness. Punctuation-only variants are still competing titles.
+          const addressKey = normalizeSessionMatchKey(address)
+          const bodyAfterAddress = boundary[2].trim()
+          if (addressKey !== '') {
+            const titleKeys = titles.map(normalizeSessionMatchKey)
+            const exactMatches = recent.filter((_, i) => titleKeys[i] === addressKey)
+            if (exactMatches.length === 1) return await deliverToTarget(exactMatches[0], bodyAfterAddress)
+            if (exactMatches.length > 1) {
+              notify('globalSessionAmbiguous', { query: address }, 'error')
+              return { ok: false, action: 'send-to-session', reason: 'ambiguous' }
+            }
+            const literalMatches = recent.filter((_, i) => titleKeys[i].includes(addressKey))
+            if (literalMatches.length === 1) return await deliverToTarget(literalMatches[0], bodyAfterAddress)
+            if (literalMatches.length > 1) {
+              setPendingTarget(bodyAfterAddress, literalMatches.map(row => ({ id: row.id, title: titleOf(row.id) })))
+              notify('globalTargetAmbiguous', { titles: literalMatches.map(row => titleOf(row.id)).join('、') })
+              return { ok: true, action: 'await-target-confirm', candidates: literalMatches.map(row => row.id) }
+            }
+            if (typeof opts.matchSession === 'function') {
+              try {
+                const found = await opts.matchSession(address, titles)
+                const match = found && found.match
+                if (match && match.kind === 'pinyin-edit' && match.ambiguous !== true && Number.isInteger(match.index)
+                  && (typeof match.score !== 'number' || match.score >= 0.82)) {
+                  return await deliverToTarget(recent[match.index], bodyAfterAddress)
+                }
+                if (match && match.ambiguous === true) {
+                  notify('globalSessionAmbiguous', { query: address }, 'error')
+                  return { ok: false, action: 'send-to-session', reason: 'ambiguous' }
+                }
+              } catch (_) {}
+            }
+          }
+        }
+        // Not a confident prefix address. If the text literally mentions a
+        // visible title, it could be a prompt *about* that session too: ask.
+        const compact = normalizeSessionMatchKey
+        const body = compact(text)
+        const mentions = recent.filter((_, i) => {
+          const title = compact(titles[i])
+          return title.length >= 2 && body.includes(title)
+        })
+        if (mentions.length === 0) return await sendCurrent(text)
+        setPendingTarget(text, mentions.map(row => ({ id: row.id, title: titleOf(row.id) })))
+        if (mentions.length === 1) {
+          notify('globalConfirmTarget', { title: titleOf(mentions[0].id) })
+          return { ok: true, action: 'await-target-confirm', candidate: mentions[0].id }
+        }
+        notify('globalTargetAmbiguous', { titles: mentions.map(row => titleOf(row.id)).join('、') })
+        return { ok: true, action: 'await-target-confirm', candidates: mentions.map(row => row.id) }
+      }
+
       const execute = async (raw) => {
+        let pendingResult
+        try {
+          pendingResult = await handlePendingReply(raw)
+        } catch (error) {
+          notify('globalFailed', { message: error && error.message ? error.message : String(error) }, 'error')
+          return { ok: false, action: 'pending-target', error: error && error.message ? error.message : String(error) }
+        }
+        if (pendingResult) return pendingResult
         const cmd = interpretGlobalVoiceCommand(raw)
         if (cmd.kind === 'none') return { ok: true, action: 'none' }
         if (cmd.kind === 'stop') {
@@ -387,7 +571,7 @@ window.__ModuleLoader__.load({
             return { ok: true, action: 'send-to-session', sessionId: targetId }
           }
           if (cmd.kind === 'new-session') return await sendNew(cmd.prompt || '')
-          if (cmd.kind === 'prompt') return await sendCurrent(cmd.text)
+          if (cmd.kind === 'prompt') return await routePromptByMention(cmd.text)
           return { ok: true, action: 'none' }
         } catch (error) {
           notify('globalFailed', { message: error && error.message ? error.message : String(error) }, 'error')
@@ -401,6 +585,7 @@ window.__ModuleLoader__.load({
           queue = queue.then(next, next)
           return queue
         },
+        clearPending,
       }
     }
 
@@ -471,6 +656,11 @@ window.__ModuleLoader__.load({
       globalSwitched: '已切换到「{title}」',
       globalSessionNotFound: '没找到匹配「{query}」的会话，仍在当前页面',
       globalSessionAmbiguous: '有多个会话匹配「{query}」，没有发送；请把目标名说得更具体',
+      globalConfirmTarget: '你是要发给「{title}」吗？说「确认」发送，说「取消」不发',
+      globalTargetAmbiguous: '你提到了多个会话：{titles}。请再说一遍要发给哪一个；说「取消」不发',
+      globalTargetCancelled: '已取消，没有发送',
+      globalTargetExpired: '确认已超时，没有发送',
+      globalTargetUnavailable: '目标会话已归档或不可见，没有发送',
       globalNoSessions: '没有可切换的会话',
       globalFailed: '语音操作失败：{message}',
       globalWorking: '正在处理：{text}',
@@ -544,6 +734,11 @@ window.__ModuleLoader__.load({
       globalSwitched: 'Switched to “{title}”',
       globalSessionNotFound: 'No session matched “{query}”; staying on the current page',
       globalSessionAmbiguous: 'Several sessions matched “{query}”; nothing was sent. Please be more specific',
+      globalConfirmTarget: 'Send this to “{title}”? Say “confirm” to send or “cancel” not to send',
+      globalTargetAmbiguous: 'You mentioned several sessions: {titles}. Say which one to send to, or “cancel”',
+      globalTargetCancelled: 'Cancelled; nothing was sent',
+      globalTargetExpired: 'Confirmation timed out; nothing was sent',
+      globalTargetUnavailable: 'The target session is archived or no longer visible; nothing was sent',
       globalNoSessions: 'There are no sessions to switch to',
       globalFailed: 'Voice action failed: {message}',
       globalWorking: 'Working on: {text}',
@@ -1297,6 +1492,7 @@ window.__ModuleLoader__.load({
       turnOff(message) {
         this.on = false
         this.mode = null
+        try { if (typeof this.onTurnOff === 'function') this.onTurnOff() } catch (_) {}
         if (this.timer !== null) { window.clearInterval(this.timer); this.timer = null }
         this.cancelWork()
         this.enrollSamples = []
@@ -2344,10 +2540,17 @@ window.__ModuleLoader__.load({
           matchSession: globalServices.matchSession,
           getPluginNavigation: () => (typeof scope.get === 'function' ? scope.get('pluginNavigation') : undefined),
           onStatus: (text, tone) => controller.set({ globalStatus: text, globalTone: tone || 'info' }),
-          onStop: () => controller.turnOff(controller.t('cancelled')),
+          onStop: () => {
+            try { router.clearPending() } catch (_) {}
+            controller.turnOff(controller.t('cancelled'))
+          },
         })
+        controller.onTurnOff = () => router.clearPending()
         controller.resultSink = text => router.handle(text)
-        scope.effect(() => () => controller.dispose())
+        scope.effect(() => () => {
+          try { router.clearPending() } catch (_) {}
+          controller.dispose()
+        })
         const dictationUi = { audio, services: globalServices, controller, router }
         scope.slots.inject('sidebar.footer.action', () => scope.slots.register({
           name: 'sidebar.footer.action',
