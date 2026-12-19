@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 (2026-12-19)
+
+- **Optional local dialect ASR (off by default)**: add `dialect-asr.js`, a Host RPC (`dialect/status`, `dialect/transcribe`) and an opt-in final-transcription route to Fun-ASR-Nano-2512 via the FunASR llama.cpp GGUF runtime (`llama-funasr-cli.exe`, encoder f16 + Qwen3-0.6B q5_K_M). The official model supports Chinese/English/Japanese and lists seven dialects including Jin, but this repo's test is synthetic Mandarin/dialect clips only; **real 后套话 is not verified**.
+- Enable with `~/.dsh/continuous-dictation/dialect.json` `{"enabled":true}`; optional files live under `~/.dsh/continuous-dictation/dialect/` in an ASCII-only path because the Windows C++ runtime cannot open the Chinese workspace path. No model weights are bundled or committed.
+- Local final stage only runs after the voiceprint gate; streaming preview remains the 14M Zipformer. If disabled, missing, erroring or timing out, the wrapper falls back to the DSH speech provider. CLI is invoked without the built-in FSMN VAD (the client already segments audio), which preserves short isolated words; tests cover local-only path, timeouts, cancellation, temp WAV cleanup and fallback.
+- Cancellation is passed from `DictationController` through `voiceRpc`/connection RPC to the Host `AbortSignal`; an aborted local request never starts a fallback (which could be cloud). The queue is bounded (default max 2 pending) and returns `dialect/busy`; abort/timeout keeps the active child and WAV until `close` (with a bounded force-kill grace) so the next spawn cannot overlap. A kill `error` event during draining is recorded but does not bypass the close/grace wait; `dispose()` uses the same stop path. HUD switches back to the DSH provider and shows a fallback notice if local fails, and restores the local label on a later success. `package.json.files` includes `dialect-asr.js`.
+- Measured on this i5-11400H CPU (includes process start/model load): 1.3 s phrase ~1.6 s; 11 s Mandarin 1 ~4.0 s. A 1.5× sped-up Mandarin clip was still transcribed; this is not real fast-speech/Jin acceptance. **85** unit tests (11 new in `tests/dialect.test.mjs`).
+
 ## 0.5.0 (2026-12-19)
 
 - **Language regression fix**: stop forcing `zh` when DSH speech selection is `auto`. The final transcription request now forwards `selection.language` unchanged, letting the provider's own multilingual detection work (SenseVoice advertises auto/zh/en/yue/ja/ko); an explicit DSH language choice remains authoritative. The Chinese streaming preview is unchanged.

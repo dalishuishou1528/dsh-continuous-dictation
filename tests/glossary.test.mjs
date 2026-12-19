@@ -184,4 +184,7 @@ test('Host connection RPC routes glossary/refine through the authenticated chann
   assert.equal(interrupted.ok, false)
   assert.equal(interrupted.error.code, 'glossary/aborted')
   assert.ok(Date.now() - started < 1000, 'in-flight cancellation should stop within one second')
+  const dialectStatus = await handler.next('dialect/status', {}, new AbortController().signal)
+  assert.equal(dialectStatus.ok, true)
+  assert.equal(typeof dialectStatus.value.enabled, 'boolean')
 })

@@ -9,6 +9,7 @@ This plugin runs on a local DeepSeek Harness (DSH) Host and its browser session.
 | `voiceprint.json` | Enrollment metadata and **four 192-number vectors**: one normalized embedding per enrollment sample (3) and their normalized mean. Also threshold, consistency threshold, quality score, timestamps, model id/SHA. Plaintext JSON; `0600` is best-effort on Windows, **not encryption**. No raw audio. | Until overwritten by re-enrollment or manually deleted. |
 | `verify-log.jsonl` (+ `.old`) | Numeric diagnostics only: UTC timestamp, fixed source enum (`preview`, `candidate` or `other`), match boolean, score/meanScore/bestScore, threshold, durationMs. No audio or transcript. | Current file rotates to `.old` after ~256 KB; about two files. Deleting the voiceprint via reset does **not** delete these logs. |
 | `glossary.json` (optional, user-created) | User-supplied vocabulary terms, explicit replacement pairs and protect spans. It contains no audio. | Until the user edits or deletes it. |
+| `dialect.json` (optional, user-created) + `dialect/` files | Opt-in local dialect engine setting and separately downloaded third-party runtime/model files. The setting contains no audio. | Until the user edits or deletes them. |
 
 The plugin itself does not persist microphone recordings, PCM buffers or transcripts. PCM lives in browser memory while listening; completed candidate audio lives in browser memory until the utterance ends. DSH session storage is separate and is described below.
 
@@ -18,6 +19,7 @@ The plugin itself does not persist microphone recordings, PCM buffers or transcr
 - After a candidate passes voiceprint, the plugin calls DSH's configured speech provider with the whole utterance WAV. If the selected provider is DeepSeek cloud ASR, that audio leaves the machine under DSH/DeepSeek's terms and may be billed. With local SenseVoice it stays local.
 - The optional streaming Zipformer and the optional tone model run locally. No audio is sent to them over the network at inference time.
 - The optional pinyin glossary pass runs inside the local Host process. It receives final ASR text only in memory and sends nothing over the network; it does not write a correction log.
+- When the optional local dialect engine is enabled and available, audio that passed the voiceprint gate is written to one temporary local WAV, transcribed by the local `llama-funasr-cli.exe`, and the temporary directory is removed afterwards. This path does not send that audio to the DSH provider. If the engine is disabled, missing, fails or times out, the plugin falls back to the DSH provider, which may be cloud; in that case the HUD switches its provider label back to the DSH provider and shows a fallback notice. The local label means the sentence was handled locally.
 - `scripts/download-models.mjs` makes outbound HTTP requests only to download public model files; it sends no user audio.
 
 ## Voice prompts and the legacy tone hint

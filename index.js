@@ -12,6 +12,7 @@ import { createStreamingService } from './streaming.js'
 import { createEmotionService } from './emotion.js'
 import { createVoiceToneRegistry, registerVoiceToneContext } from './voice-tone.js'
 import { createGlossaryService } from './asr-glossary.js'
+import { createDialectService } from './dialect-asr.js'
 
 export const name = 'continuous-dictation'
 
@@ -29,6 +30,7 @@ export function apply(ctx) {
   const emotion = createEmotionService()
   const voiceTone = createVoiceToneRegistry()
   const glossary = createGlossaryService()
+  const dialect = createDialectService()
 
   // Session-scoped tone hint: never in the user message or chat bubble, but DSH
   // persists it as a collapsed, expandable runtime-context injection (and logs it).
@@ -36,6 +38,7 @@ export function apply(ctx) {
     registerVoiceToneContext(scope.systemPrompt, voiceTone)
   })
   ctx.effect(() => () => voiceTone.dispose())
+  ctx.effect(() => () => dialect.dispose())
 
   // The RPC transport is authenticated by DSH's Connection service. `webServer`
   // is needed by connection.rpc.handle() to attach its route. `ctx.inject`
@@ -46,6 +49,7 @@ export function apply(ctx) {
     const dispose = connection.rpc.handle(VOICEPRINT_CHANNEL, (endpoint, payload, signal) => {
       if (typeof endpoint === 'string' && endpoint.startsWith('stream/')) return streaming.rpc(endpoint, payload)
       if (typeof endpoint === 'string' && endpoint.startsWith('glossary/')) return glossary.rpc(endpoint, payload, signal)
+      if (typeof endpoint === 'string' && endpoint.startsWith('dialect/')) return dialect.rpc(endpoint, payload, signal)
       if (endpoint === 'emotion/remember') {
         const stored = voiceTone.remember(payload || {})
         if (stored !== null) return { ok: true, value: { stored: true, label: stored.label, zh: stored.zh } }

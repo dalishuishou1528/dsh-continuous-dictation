@@ -13,6 +13,7 @@ DeepSeek Harness（DSH）的**全局常驻语音控制插件**：像 Skydive 一
 - **完整句才处理**：0.7 秒静音只产生候选；文本未完结就继续听，下一次对整句重新识别。
 - **多语言识别与术语校正**：最终请求原样沿用 DSH 的语音语言选择（默认 `auto` 保持 `auto`，不再强制普通话；也支持引擎声明的 `zh/en/yue/ja/ko` 等）；随后按带声调拼音在本机匹配财务/审计术语，纠正同音错字（例：`钩机差异 → 勾稽差异`）。
 - **自然语序与标题模糊匹配**：可识别「现在把会话窗口切换到…」「帮我把会话窗口切到…」等说法；标题按带声调拼音容许同音错字或漏一个音节（示例：「季度项目里成碑报」→「季度项目里程碑报告」），模糊匹配不稳时会拒绝而不是乱切。
+- **可选本地方言增强（v0.6.0，默认关闭）**：通过 `~/.dsh/continuous-dictation/dialect.json` 开启后，最终转写改走本机 Fun-ASR-Nano-2512 GGUF；官方模型卡列有晋语等 7 种方言。语音仍先过声纹门禁；失败或关闭时回退 DSH speech provider。
 - **自动执行**：候选通过声纹与最终 ASR 后交给全局路由器；任务经 DSH Session API 成为当前会话或新会话的 prompt，无需再按发送。
 - **TTS 防回声**：检测到回复朗读音频时暂停采集，播完稍候恢复。
 - **不改变默认声线**：语音控制本身不负责选择 TTS 音色，也不在全局模式追加旧版的实验性语气上下文。
@@ -70,7 +71,7 @@ node scripts/download-models.mjs --check
 ### 多语言识别、会话标题匹配与准确率
 
 - **语言选择（v0.5.0 修复）**：不再在 `auto` 时强制 `zh`。最终请求的 `language` 原样取自 DSH speech selection；默认 `auto` 交由 provider 自己检测语言（本机 SenseVoice 声明支持 `auto/zh/en/yue/ja/ko`），显式选了 `zh/en/…` 也原样传递。只声明 `auto` 的 provider（例如 DeepSeek 云端）仍由 Host 收到 `auto`。流式预览用的 14M Zipformer 是中文模型，非普通话的临时字幕可能较弱，但最终文本以所选 provider 为准。v0.4.0 强制 zh 是一个回退，已在 v0.5.0 撤掉。
-- **方言边界（未新增晋语模型）**：恢复 `auto` 不等于新增晋语/后套话识别。DSH 本机 SenseVoice 的声明列表不含晋语，DeepSeek 云端只声明 `auto`（不保证后套话）；本插件没有任何晋语声学模型或方言训练数据。当前 provider 识别不了的方言，本版不会靠术语表或模糊标题来“假装识别”。需要晋语时，应换用明确支持晋语的服务/本地模型（例如 Qwen-Audio 3.1 ASR 或 Fun-ASR-Nano），并用真实后套话录音验收。
+- **默认 provider 的方言边界**：`auto` 只恢复 provider 自身的检测能力，不等于新增晋语。SenseVoice 的 `languages` 不含晋语，DeepSeek 云端只声明 `auto`，因此默认链路不能保证后套话。v0.6.0 另增**默认关闭**的可选本地 Fun-ASR-Nano 方言增强；它没有经过真实后套话录音验收，不能仅凭模型卡声称后套话已解决。
 - **自然语序与拼音模糊会话标题**：解释器先去掉「嗯／呃／现在／请／帮我」等口语前缀，并只在明确说了会话对象时把宾语前置（「把会话窗口…」「把对话…」「把绘画窗口…」）；「把窗口切到全屏」「把页面切换到深色模式」「把绘画换到水彩风格」等通用界面/编辑说法仍是普通任务。含前文时，仅尾句明确带会话对象的切换才作为命令；「请帮我改一下这个设置。切换到静音模式。」不会被尾句抢走。显式切换时如果精确/子串标题匹配失败，会把可见会话标题交给本机 Host，用 pinyin-pro 做带声调拼音 token 相似度匹配：可以容忍同音错字和一个音节的漏读/多读（示例 `季度项目里成碑报` → `季度项目里程碑报告`，score 0.8889）。相似度对所有候选统一按 token 编辑距离计算，短标题不享有人工高分；领先不够或分数低于阈值的候选不切换；隐藏/归档/非当前空白会话仍被排除。编辑动词（如「改成过去式」）仍是普通任务。
 - **本机术语表纠错**：最终 ASR 文本先经过 `asr-glossary.js`，用 `pinyin-pro` 逐窗口比较**带声调拼音**。只有整个词的音节与内置**财务/审计**高频术语相同且写法不同才会替换，例如 `钩机 → 勾稽`（DSH 命令词已从默认表刻意移除，避免误改普通词）。它不发网络请求、不改音频、不调用额外模型；HUD 显示「已按术语表校正：…」。
 - **可自定义**：`~/.dsh/continuous-dictation/glossary.json` 可加术语、明确替换对与保护词，保存后下一条候选即生效（按文件 mtime/size 重新读）。`replace` 的结果是最终值（不会再被拼音表二次改写）；`protect` 用于保留一个本来正确的拼写：
@@ -83,6 +84,17 @@ node scripts/download-models.mjs --check
 - **误改防护**：默认术语表移除了高歧义项（如 `研发支出` 会把正常句 `研发之初` 改坏、`普通话` 会改坏 `普通化`、`审计意见` 会改坏 `审计一件`）；这些正常句子已有负例测试。即使如此，拼音同音替换仍是启发式，其他上下文仍可能误改，详见已知限制。
 - **本机界面**：`pinyin-pro@3.29.5` 是本地 Host 依赖，安装插件时随依赖安装；纯离线运行。词表文件和匹配记录不写入日志；经过校正的文本会按正常消息进入 DSH 会话历史（原识别拼写不另存）。
 
+### 可选：本机方言增强（Fun-ASR-Nano GGUF，v0.6.0）
+
+默认关闭，不影响原有 DSH 语音路径。开启后，`DictationController` 的**最终转写**先调用本机 `llama-funasr-cli.exe`（Fun-ASR-Nano-2512，SenseVoice encoder + Qwen3-0.6B LLM，q5_K_M GGUF）；只有通过声纹门禁的候选才会进入识别。**这段音频不会发给 DSH provider/云端**；如果关闭、模型缺失、识别失败或超时，会回退到 DSH 当前 provider（云端时音频仍会按 DSH 的规则处理）。流式预览字幕仍是 14M Zipformer，方言时可能不准，最终文本以本地引擎为准。成功路径的 HUD 显示 `本地 · FunASR-Nano（方言）`；回退时 HUD 会把 provider 标签改回 DSH 默认值并显示「方言引擎不可用，本句已回退 DSH 语音」提示，下一句本地成功后恢复本地标签。
+
+启用方式：本机配置文件 `~/.dsh/continuous-dictation/dialect.json` 写 `{"enabled":true}`。引擎与权重不随仓库分发，放在 `~/.dsh/continuous-dictation/dialect/`（**必须为纯 ASCII 路径**：Windows C++ 引擎读不了含中文的权重路径）：
+
+- `funasr-llamacpp-0.1.9/llama-funasr-cli.exe` — 来自 FunASR `runtime-llamacpp-v0.1.9` 的 `funasr-llamacpp-windows-x64-avx2.zip`。
+- `funasr-nano-gguf/funasr-encoder-f16.gguf`、`qwen3-0.6b-q5km.gguf` — 来自 `FunAudioLLM/Fun-ASR-Nano-GGUF`（另可放 `fsmn-vad.gguf`；本插件不使用内置 VAD，避免二次分段吞掉单独的短词）。
+
+`dialect/enabled=false` 或删掉配置文件即关闭。本机实测（i5-11400H、15.7 GB RAM、纯 CPU、含进程启动和模型加载）：1.3 秒短词「勾稽差异。」约 1.6 秒，11 秒普通话段约 4.0 秒；1.5 倍 `atempo` 的加速语音仍识别出原句。**这是合成普通话短测，不是后套话实测**；4 段普通话音 TTS 中出现 `补提→补贴`、`三千二百八十→3280` 等错误，因此它不是通用的“更准”替换。官方模型卡称支持晋语等 7 种方言，但是否听得清具体后套话、快语速必须用真实录音验收。
+
 ### 语音长度到底是多少？
 
 不要把「28 秒 / 80 字」当成实时硬截断，它只在**候选**（0.7 秒停顿或 45 秒分段）且识别完成后检查。因此实际一条可能超过 28 秒；连续说话没有停顿时，先由 45 秒分段触发候选。底层语音网关默认单次请求 **120 秒 / 4 MiB**，插件据此计算音频与字节预算；超过预算的累积音频在送声纹/ASR 前丢弃并提示，不会把必然被网关拒绝的超长音频继续攒下去。原来的小麦克风按钮是 DSH 自带功能，单次 120 秒，和本插件独立。
@@ -92,7 +104,7 @@ node scripts/download-models.mjs --check
 1. 浏览器每 100 ms 将 16 kHz 单声道 PCM 送给 Host 的流式服务，每个窗口有独立 `streamId`，避免多窗口字幕串线。
 2. VAD 按 0.7 秒静音或 45 秒分段产生候选；累积音频按**快照**送检，后续新音频不会把早先的短句误判为长句。
 3. 候选先在本机用 CAM++ 做声纹比对；不匹配只显示「未送识别」，不调用最终语音识别，不写草稿、不发送。
-4. 通过后才调用 DSH 当前 speech provider（本机 SenseVoice 或 DeepSeek 云端 ASR）转写整句；若是云端，此时音频会离开本机，按你配置的服务计费/处理。
+4. 通过后才做最终转写：若本地方言增强已启用且可用，调用本机 FunASR-Nano GGUF；否则调用 DSH 当前 speech provider（本机 SenseVoice 或 DeepSeek 云端 ASR）。云端时音频会离开本机，按你配置的服务计费/处理。
 5. 仅当完整（句末启发式或 80 字符 / 28 秒兜底）才交给全局路由器：UI 指令直接调用 DSH 的会话/面板服务；普通任务通过 `sessions.create` + `session.prompt(..., 'queue')` 或当前会话的 `session.prompt` 提交，并返回宿主是否接受。新会话用当前工作区；会话列表由 DSH 维护，切换只改变当前主视图，不关闭全局聆听。
 6. 最终 ASR 先过可选的本机术语表（带声调拼音同音匹配），然后才做完整性判断与路由；术语表失败时原样使用 ASR 文本，不阻塞发送。
 7. 流式文字在提前声纹检查或候选通过后显示。**提前通过后到下一候选之间，若有别人紧贴着接话，其临时字幕可能短暂出现在「听到」里**；最终发送要等候选对整句的声纹校验，但这不等于能防止声纹被误接受。
@@ -131,7 +143,7 @@ node scripts/check-public.mjs
 node scripts/download-models.mjs --check
 ```
 
-- 74 项无模型可运行的自动化测试覆盖 VAD、快照/预算、流式隔离、声纹、语气、全局指令解释与路由、语言选择、自然语序、标题模糊匹配和术语表纠错。
+- 85 项无模型可运行的自动化测试覆盖 VAD、快照/预算、流式隔离、声纹、语气、全局指令解释与路由、语言选择、自然语序、标题模糊匹配、术语表纠错和可选方言引擎（假子进程、超时/取消/回退、队列上限、等待子进程 close 后才释放、kill error 不提前放行、grace 兜底、dispose、取消信号全链传递、npm 打包白名单）。
 - 可选的 GitHub Actions 配置模板见 [ci/github-actions-ci.yml](ci/github-actions-ci.yml)（Node 24 安装 pinyin-pro、语法检查、hermetic 测试、公开隐私扫描；不运行麦克风、付费 ASR 或下载模型）。把它复制到 `.github/workflows/ci.yml` 即可启用。
 - 真实模型 smoke 与真机体验需另行执行，不把单元测试冒充真机验收。
 
@@ -141,6 +153,7 @@ node scripts/download-models.mjs --check
 - `voiceprint.js` — Host 声纹服务（CAM++、核验、阈值、模型摘要校验）
 - `streaming.js` — Host 流式识别（按 `streamId` 隔离）
 - `asr-glossary.js` — Host 本地术语表（pinyin-pro 同音匹配与用户术语文件）
+- `dialect-asr.js` — 可选 Host 本地方言引擎（FunASR-Nano GGUF，默认关闭；失败回退 DSH provider）
 - `emotion.js` — 可选本地语气标签
 - `voice-tone.js` — 会话级语气上下文注册表
 - `index.js` — DSH Connection RPC 入口

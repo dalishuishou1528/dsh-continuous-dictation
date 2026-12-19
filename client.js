@@ -623,10 +623,10 @@ window.__ModuleLoader__.load({
 
     /** Minimal client for the local voiceprint RPC channel exposed by index.js. */
     function createVoiceRpc(connection) {
-      return async (endpoint, payload = {}) => {
+      return async (endpoint, payload = {}, signal) => {
         let raw
         try {
-          raw = await connection.rpc.call(VOICEPRINT_CHANNEL, endpoint, payload)
+          raw = await connection.rpc.call(VOICEPRINT_CHANNEL, endpoint, payload, signal)
         } catch (error) {
           const failure = new Error(errorMessage(error))
           failure.code = 'voiceprint/transport'
@@ -641,6 +641,46 @@ window.__ModuleLoader__.load({
           throw failure
         }
         return raw.value
+      }
+    }
+
+    /** Prefer the optional local dialect ASR when explicitly enabled, else use DSH speech. */
+    function createDialectAwareTranscriber(options = {}) {
+      const abortedResult = () => ({
+        ok: false,
+        error: { code: 'dialect/aborted', message: '语音识别已取消' },
+      })
+      return async (request, signal) => {
+        if (signal && signal.aborted) return abortedResult()
+        const audioBase64 = request && typeof request.audioBase64 === 'string' ? request.audioBase64 : ''
+        let attemptedLocal = false
+        if (audioBase64 !== '' && typeof options.dialectStatus === 'function' && typeof options.dialectTranscribe === 'function') {
+          try {
+            const state = await options.dialectStatus(signal)
+            if (signal && signal.aborted) return abortedResult()
+            attemptedLocal = true
+            if (state && state.enabled === true) {
+              if (state.available === true) {
+                const result = await options.dialectTranscribe(audioBase64, signal)
+                if (signal && signal.aborted) return abortedResult()
+                if (result && result.enabled !== false && typeof result.text === 'string' && result.text.trim() !== '') {
+                  try { if (typeof options.onDialectUsed === 'function') options.onDialectUsed() } catch (_) {}
+                  return { ok: true, value: { text: result.text } }
+                }
+              }
+            }
+          } catch (_) {
+            // A cancelled local request must never start a fallback request
+            // (which may be a cloud provider). Otherwise fall back to DSH.
+            if (signal && signal.aborted) return abortedResult()
+            attemptedLocal = true
+          }
+        }
+        if (signal && signal.aborted) return abortedResult()
+        if (attemptedLocal) {
+          try { if (typeof options.onDialectFallback === 'function') options.onDialectFallback() } catch (_) {}
+        }
+        return options.defaultTranscribe(request, signal)
       }
     }
 
@@ -1270,6 +1310,15 @@ window.__ModuleLoader__.load({
             if (!(prep === 'ready' || prep === 'standby' || prep === 'waking')) throw new Error('DSH_NOT_READY:' + provider.name + ':' + prep)
             this.catalog = catalog
             providerLabel = (provider.location === 'cloud' ? '云端' : '本地') + ' · ' + provider.name
+            this.defaultProviderLabel = providerLabel
+            if (typeof this.services.dialectStatus === 'function') {
+              try {
+                const dialect = await this.services.dialectStatus()
+                if (dialect && dialect.enabled === true && dialect.available === true) {
+                  providerLabel = '本地 · FunASR-Nano（方言）'
+                }
+              } catch (_) {}
+            }
             this.utteranceBudget = utteranceBudgetFromCatalog(catalog)
             cap = new ContinuousCapture({
               pauseMs: LISTEN_PAUSE_MS,
@@ -2167,9 +2216,30 @@ window.__ModuleLoader__.load({
       ctx.inject(['remote.speech', 'slots', 'locale'], (scope) => {
         scope.effect(() => scope.locale.register(NS, { zh: ZH, en: EN }))
         const translate = scope.locale.bind(NS)
+        const dialectStatus = signal => voiceRpc('dialect/status', {}, signal)
+        const transcribeWithDialect = createDialectAwareTranscriber({
+          defaultTranscribe: (request, signal) => scope.remote.speech.transcribe(request, signal),
+          dialectStatus,
+          dialectTranscribe: (audioBase64, signal) => voiceRpc('dialect/transcribe', { audioBase64 }, signal),
+          onDialectFallback: () => {
+            if (controller.snapshot.provider === '本地 · FunASR-Nano（方言）') {
+              controller.set({
+                provider: controller.defaultProviderLabel || 'DSH 语音',
+                globalStatus: '方言引擎不可用，本句已回退 DSH 语音',
+                globalTone: 'error',
+              })
+            }
+          },
+          onDialectUsed: () => controller.set({
+            provider: '本地 · FunASR-Nano（方言）',
+            globalStatus: '',
+            globalTone: 'info',
+          }),
+        })
         const globalServices = {
           catalog: () => scope.remote.speech.catalog(),
-          transcribe: (request, signal) => scope.remote.speech.transcribe(request, signal),
+          transcribe: transcribeWithDialect,
+          dialectStatus,
           voiceprint,
           streaming,
           glossary: text => voiceRpc('glossary/refine', { text }),
@@ -2230,6 +2300,7 @@ window.__ModuleLoader__.load({
         isLikelyComplete, carryIncompleteText, inferTextAnger, resolveEmotion, utteranceBudgetFromCatalog,
         SpeechSegmenter, createAudioActivity, DictationController,
         interpretGlobalVoiceCommand, createGlobalVoiceRouter, createVoiceRpc,
+        createDialectAwareTranscriber,
       },
     }
   },
